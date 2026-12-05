@@ -511,6 +511,7 @@ function HandTurnTimer({ onExpire }) {
       role="timer"
       aria-label={`${secondsRemaining} seconds remaining`}
     >
+      <span className="hand-turn-timer-label">TIME</span>
       {secondsRemaining}s
     </span>
   )
