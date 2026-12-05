@@ -1914,12 +1914,11 @@ function App() {
       ? Number.isInteger(insertIndex)
         ? insertIndex
         : Array.from({ length: existingStack.cards.length + 1 }, (_, index) => index)
-          .find((index) => canInsertCardsAtIndex(existingStack.cards, stackCards, index))
+          .find((index) => canTryInsertCardsAtIndex(existingStack.cards, stackCards, index))
       : null
-    const canExtendSelectedStack = !jokerUnknown
-      && existingStack
+    const canExtendSelectedStack = existingStack
       && Number.isInteger(insertionIndex)
-      && canInsertCardsAtIndex(existingStack.cards, stackCards, insertionIndex)
+      && canTryInsertCardsAtIndex(existingStack.cards, stackCards, insertionIndex)
 
     if (existingStack && !canExtendSelectedStack) {
       setToast('Those cards cannot be inserted at that position in the selected stack.')
@@ -2003,7 +2002,7 @@ function App() {
     const candidateCards = currentHand.filter((card) => cardIds.includes(card.id))
     const insertIndex = getStackInsertionIndex(event.currentTarget, event.clientX)
     if (stack && cardIds.length > 0) {
-      if (canInsertCardsAtIndex(stack.cards, candidateCards, insertIndex)) {
+      if (canTryInsertCardsAtIndex(stack.cards, candidateCards, insertIndex)) {
         playSelectedStack(cardIds, stackIndex, insertIndex)
       } else {
         setToast('Those cards cannot be inserted at that position in the selected stack.')
@@ -2273,10 +2272,21 @@ function App() {
   }
   const selectedCards = currentHand.filter((card) => selectedCardIds.includes(card.id))
   const hasPlayedStack = hasPlayerPlayedStack(game?.stacks, myPlayer?.id)
+  const canTryInsertCardsAtIndex = (stackCards, candidateCards, index) => {
+    const jokerIsUnknown = game?.jokerMode === 'blind'
+      && !canSeeJoker(game.jokerMode, playerId, game.jokerSeenBy)
+    if (jokerIsUnknown && !game.isSinglePlayer) {
+      return candidateCards.length > 0
+        && Number.isInteger(index)
+        && index >= 0
+        && index <= stackCards.length
+    }
+    return canInsertCardsAtIndex(stackCards, candidateCards, index)
+  }
   const selectedStack = Number.isInteger(selectedStackIndex) ? game?.stacks[selectedStackIndex] : null
   const selectedStackInsertionIndexes = hasPlayedStack && selectedStack
     ? Array.from({ length: selectedStack.cards.length + 1 }, (_, index) => index)
-      .filter((index) => canInsertCardsAtIndex(selectedStack.cards, selectedCards, index))
+      .filter((index) => canTryInsertCardsAtIndex(selectedStack.cards, selectedCards, index))
     : []
   const selectedCardsExtendStack = selectedStackInsertionIndexes.length > 0
   const activeStackInsertionIndex = selectedStackInsertionIndexes.includes(stackInsertionIndex)
@@ -2764,7 +2774,7 @@ function App() {
                     const ownerName = owner?.id === playerId ? 'You' : owner?.name ?? 'Unknown player'
                     const validInsertionIndexes = hasPlayedStack
                       ? Array.from({ length: stack.cards.length + 1 }, (_, index) => index)
-                        .filter((index) => canInsertCardsAtIndex(stack.cards, selectedCards, index))
+                        .filter((index) => canTryInsertCardsAtIndex(stack.cards, selectedCards, index))
                       : []
                     const canSelectStack = validInsertionIndexes.length > 0
                     const isSelectedStack = selectedStackIndex === stackIndex
@@ -2811,7 +2821,7 @@ function App() {
                           const insertIndex = getStackInsertionIndex(event.currentTarget, event.clientX)
                           if (
                             hasPlayedStack
-                            && (!candidateCards.length || canInsertCardsAtIndex(stack.cards, candidateCards, insertIndex))
+                            && (!candidateCards.length || canTryInsertCardsAtIndex(stack.cards, candidateCards, insertIndex))
                           ) {
                             setDropTargetStackIndex(stackIndex)
                             setDropTargetStackInsertIndex(insertIndex)
@@ -3394,6 +3404,16 @@ function App() {
                   </div>
                 ))}
               </div>
+
+              {musicState?.videoId && (
+                <section className="winner-song-player" aria-label="Winner song">
+                  <div className="winner-song-heading">
+                    <Music2 size={14} />
+                    <span>{game.winner}&apos;s winning song</span>
+                  </div>
+                  <SharedMusicPlayer music={musicState} />
+                </section>
+              )}
 
               <div className="winner-actions">
                 <button className="winner-action-primary" onClick={() => setScreen('table')}>

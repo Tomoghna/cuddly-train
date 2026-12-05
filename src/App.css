@@ -943,6 +943,38 @@ button:disabled {
   margin: 18px 0;
 }
 
+.winner-song-player {
+  margin: 0 0 18px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 12px;
+  overflow: hidden;
+  background: rgba(8, 14, 11, 0.72);
+}
+
+.winner-song-heading {
+  min-height: 38px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 11px;
+  color: #d8e4db;
+  font-size: 11px;
+  font-weight: 800;
+}
+
+.winner-song-heading svg {
+  color: #a4d8ad;
+}
+
+.winner-song-player .music-player-wrap {
+  border-width: 1px 0 0;
+  border-radius: 0;
+}
+
+.winner-song-player .music-player-hint {
+  color: #b6c2ba;
+}
+
 .winner-pill {
   min-height: 64px;
   display: grid;
