@@ -1,17 +1,33 @@
-import { Fragment, useEffect, useRef, useState } from 'react'
+import { Fragment, memo, useEffect, useRef, useState } from 'react'
 import {
   ArrowLeft,
+  BarChart3,
   Check,
   ChevronLeft,
   ChevronRight,
   Copy,
   Crown,
   Layers3,
+  LogIn,
+  LogOut,
+  Medal,
+  MessageCircle,
+  Mic,
+  MicOff,
+  Music2,
+  Pause,
   Play,
   Plus,
   RefreshCw,
   Send,
+  ShieldCheck,
+  Star,
+  Trophy,
   Users,
+  Volume2,
+  VolumeX,
+  Wallet,
+  X,
   Zap,
 } from 'lucide-react'
 import {
@@ -38,6 +54,7 @@ import {
   suits,
 } from './gameRules.js'
 import { getReconnectDelay, getWebSocketUrl } from './websocketRecovery.js'
+import { apiRequest, getApiUrl } from './authClient.js'
 import './App.css'
 
 const palette = ['mint', 'violet', 'amber', 'rose']
@@ -45,8 +62,327 @@ const INITIAL_HAND_SIZE = 8
 const TURN_DURATION_SECONDS = 90
 const DEAL_CARD_INTERVAL_MS = 140
 const DEAL_FLIGHT_DURATION_MS = 560
-const WINNER_REVEAL_DELAY_MS = 2500
+const WINNER_REVEAL_DELAY_MS = 900
+const CHAT_BUBBLE_DURATION_MS = 5000
 const MULTIPLAYER_SESSION_KEY = 'fiss.multiplayer-session'
+
+function showChatBubble(message, setChatBubbles, chatBubbleTimersRef) {
+  const previousTimer = chatBubbleTimersRef.current.get(message.playerId)
+  if (previousTimer) window.clearTimeout(previousTimer)
+
+  setChatBubbles((bubbles) => new Map(bubbles).set(message.playerId, message))
+  const timer = window.setTimeout(() => {
+    chatBubbleTimersRef.current.delete(message.playerId)
+    setChatBubbles((bubbles) => {
+      if (bubbles.get(message.playerId)?.id !== message.id) return bubbles
+      const nextBubbles = new Map(bubbles)
+      nextBubbles.delete(message.playerId)
+      return nextBubbles
+    })
+  }, CHAT_BUBBLE_DURATION_MS)
+  chatBubbleTimersRef.current.set(message.playerId, timer)
+}
+
+function togglePlayerMute(playerId, setMutedPlayerIds) {
+  setMutedPlayerIds((mutedPlayerIds) => {
+    const nextMutedPlayerIds = new Set(mutedPlayerIds)
+    if (nextMutedPlayerIds.has(playerId)) nextMutedPlayerIds.delete(playerId)
+    else nextMutedPlayerIds.add(playerId)
+    return nextMutedPlayerIds
+  })
+}
+
+function isChatMuted(playerId, muteAllChat, mutedChatPlayerIds) {
+  return muteAllChat || mutedChatPlayerIds.has(playerId)
+}
+
+function getYouTubeVideoId(value) {
+  const input = value.trim()
+  if (/^[A-Za-z0-9_-]{11}$/.test(input)) return input
+
+  let url
+  try {
+    url = new URL(input)
+  } catch {
+    try {
+      url = new URL(`https://${input}`)
+    } catch {
+      return null
+    }
+  }
+
+  const host = url.hostname.toLowerCase().replace(/^www\./, '')
+  if (host === 'youtu.be') {
+    const videoId = url.pathname.split('/').filter(Boolean)[0]
+    return /^[A-Za-z0-9_-]{11}$/.test(videoId ?? '') ? videoId : null
+  }
+  if (!['youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtube-nocookie.com'].includes(host)) return null
+
+  const path = url.pathname.split('/').filter(Boolean)
+  const videoId = url.searchParams.get('v')
+    ?? (['embed', 'shorts', 'live'].includes(path[0]) ? path[1] : null)
+  return /^[A-Za-z0-9_-]{11}$/.test(videoId ?? '') ? videoId : null
+}
+
+const SharedMusicPlayer = memo(function SharedMusicPlayer({ music }) {
+  if (!music?.videoId) {
+    return (
+      <div className="music-player-empty">
+        <span className="music-player-icon"><Music2 size={22} /></span>
+        <b>No song is playing yet</b>
+        <span>Add a YouTube link below to set the table soundtrack.</span>
+      </div>
+    )
+  }
+
+  const embedUrl = `https://www.youtube-nocookie.com/embed/${music.videoId}?autoplay=${music.isPlaying ? 1 : 0}&controls=1&playsinline=1&rel=0&start=${music.startPositionSeconds ?? music.positionSeconds}`
+
+  return (
+    <div className="music-player-wrap">
+      <iframe
+        className="music-player"
+        src={embedUrl}
+        title="Shared table music"
+        allow="autoplay; encrypted-media; picture-in-picture; web-share"
+        referrerPolicy="strict-origin-when-cross-origin"
+        allowFullScreen
+      />
+      <p className="music-player-hint">If autoplay is blocked, tap play in the video to listen.</p>
+    </div>
+  )
+})
+
+function RemoteAudio({ stream, muted }) {
+  const audioRef = useRef(null)
+
+  useEffect(() => {
+    if (audioRef.current) audioRef.current.srcObject = stream
+  }, [stream])
+
+  return <audio ref={audioRef} autoPlay muted={muted} />
+}
+
+function getIceServers() {
+  const configuredServers = import.meta.env.VITE_ICE_SERVERS
+  if (!configuredServers) return []
+
+  const servers = JSON.parse(configuredServers)
+  if (!Array.isArray(servers) || servers.some((server) => (
+    !server || typeof server !== 'object'
+    || !(typeof server.urls === 'string' || Array.isArray(server.urls))
+  ))) {
+    throw new Error('VITE_ICE_SERVERS must be a JSON array of ICE server objects.')
+  }
+  return servers
+}
+
+function AccountScreen({ apiUrl, googleLoginEnabled, onAuthenticated, onBack }) {
+  const [mode, setMode] = useState('login')
+  const [username, setUsername] = useState('')
+  const [email, setEmail] = useState('')
+  const [password, setPassword] = useState('')
+  const [error, setError] = useState('')
+  const [submitting, setSubmitting] = useState(false)
+
+  const submit = async (event) => {
+    event.preventDefault()
+    setError('')
+    setSubmitting(true)
+    try {
+      const path = mode === 'register' ? '/api/auth/register' : '/api/auth/login'
+      const body = mode === 'register' ? { username, email, password } : { email, password }
+      const result = await apiRequest(apiUrl, path, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      })
+      onAuthenticated(result.user)
+    } catch (requestError) {
+      setError(requestError.message)
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  return (
+    <section className="setup-shell account-shell">
+      <div className="setup-card auth-card">
+        <header className="setup-topbar">
+          <div className="setup-brand">
+            <span className="setup-brand-mark">F</span>
+            <span className="setup-brand-copy"><b>FISS</b><small>PLAYER ACCOUNT</small></span>
+          </div>
+          <button className="ghost-button" onClick={onBack}><ArrowLeft size={15} /> Back</button>
+        </header>
+        <div className="setup-heading">
+          <div className="eyebrow">{mode === 'register' ? 'CREATE AN ACCOUNT' : 'WELCOME BACK'}</div>
+          <h1>{mode === 'register' ? 'Join the table' : 'Sign in'}</h1>
+          <p>Save your rating, match record, and in-game credits.</p>
+        </div>
+        <form className="auth-form" onSubmit={submit}>
+          {mode === 'register' && (
+            <label className="field full-width">
+              <span>Username</span>
+              <input
+                autoComplete="nickname"
+                minLength={2}
+                maxLength={24}
+                value={username}
+                onChange={(event) => setUsername(event.target.value)}
+                placeholder="Your table name"
+                required
+              />
+            </label>
+          )}
+          <label className="field full-width">
+            <span>Email</span>
+            <input
+              autoComplete="email"
+              type="email"
+              maxLength={254}
+              value={email}
+              onChange={(event) => setEmail(event.target.value)}
+              placeholder="you@example.com"
+              required
+            />
+          </label>
+          <label className="field full-width">
+            <span>Password</span>
+            <input
+              autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
+              type="password"
+              minLength={mode === 'register' ? 12 : undefined}
+              maxLength={128}
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+              placeholder={mode === 'register' ? 'At least 12 characters' : 'Your password'}
+              required
+            />
+          </label>
+          {error && <p className="auth-error" role="alert">{error}</p>}
+          <button className="primary-button full auth-submit" type="submit" disabled={submitting}>
+            <LogIn size={16} /> {submitting ? 'Please wait...' : mode === 'register' ? 'Create account' : 'Sign in'}
+          </button>
+        </form>
+        <div className="auth-separator"><span>OR</span></div>
+        <button
+          type="button"
+          className="google-login-button"
+          disabled={!googleLoginEnabled || !apiUrl || submitting}
+          title={!googleLoginEnabled ? 'Google sign-in is not configured on the account server.' : undefined}
+          onClick={() => {
+            if (apiUrl && googleLoginEnabled) window.location.assign(`${apiUrl}/api/auth/google`)
+          }}
+        >
+          <ShieldCheck size={17} />
+          {googleLoginEnabled ? 'Continue with Google' : 'Google sign-in not configured'}
+        </button>
+        <p className="auth-mode-switch">
+          {mode === 'register' ? 'Already have an account?' : 'New to FISS?'}{' '}
+          <button type="button" onClick={() => {
+            setMode((current) => current === 'register' ? 'login' : 'register')
+            setError('')
+          }}>
+            {mode === 'register' ? 'Sign in' : 'Create one'}
+          </button>
+        </p>
+        <p className="auth-footnote">In-game credits have no cash value.</p>
+      </div>
+    </section>
+  )
+}
+
+function LeaderboardScreen({ apiUrl, onBack }) {
+  const [metric, setMetric] = useState('rating')
+  const [result, setResult] = useState({ metric: null, players: [], error: '' })
+  const loading = result.metric !== metric
+  const players = loading ? [] : result.players
+  const error = loading ? '' : result.error
+  const metrics = [
+    { id: 'rating', label: 'Rating' },
+    { id: 'wins', label: 'Wins' },
+    { id: 'winRate', label: 'Win rate' },
+    { id: 'points', label: 'Points' },
+  ]
+
+  useEffect(() => {
+    let active = true
+    apiRequest(apiUrl, `/api/leaderboard?by=${metric}`)
+      .then((result) => {
+        if (active) setResult({ metric, players: result.leaderboard, error: '' })
+      })
+      .catch((requestError) => {
+        if (active) setResult({ metric, players: [], error: requestError.message })
+      })
+    return () => { active = false }
+  }, [apiUrl, metric])
+
+  return (
+    <section className="setup-shell leaderboard-shell">
+      <div className="setup-card leaderboard-card">
+        <header className="setup-topbar">
+          <div className="setup-brand">
+            <span className="setup-brand-mark">F</span>
+            <span className="setup-brand-copy"><b>FISS</b><small>LEADERBOARD</small></span>
+          </div>
+          <button className="ghost-button" onClick={onBack}><ArrowLeft size={15} /> Back</button>
+        </header>
+        <div className="setup-heading">
+          <div className="eyebrow">THE TABLE RANKINGS</div>
+          <h1>Player leaderboard</h1>
+          <p>Ranked players across every completed multiplayer match.</p>
+        </div>
+        <div className="leaderboard-tabs" role="tablist" aria-label="Rank players by">
+          {metrics.map((item) => (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={metric === item.id}
+              className={metric === item.id ? 'selected' : ''}
+              key={item.id}
+              onClick={() => setMetric(item.id)}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+        {error && <p className="auth-error" role="alert">{error}</p>}
+        {loading ? (
+          <p className="leaderboard-empty">Loading rankings...</p>
+        ) : players.length === 0 ? (
+          <p className="leaderboard-empty">No ranked matches yet. Finish a multiplayer game to appear here.</p>
+        ) : (
+          <div className="leaderboard-list" role="table" aria-label={`${metrics.find((item) => item.id === metric)?.label} leaderboard`}>
+            <div className="leaderboard-row leaderboard-header" role="row">
+              <span role="columnheader">Rank</span>
+              <span role="columnheader">Player</span>
+              <span role="columnheader">{metrics.find((item) => item.id === metric)?.label}</span>
+              <span role="columnheader">Games</span>
+            </div>
+            {players.map((player) => (
+              <div className="leaderboard-row" role="row" key={player.username}>
+                <span className={`leaderboard-place${player.rank <= 3 ? ' top-rank' : ''}`} role="cell">
+                  {player.rank <= 3 ? <Medal size={15} /> : `#${player.rank}`}
+                </span>
+                <span className="leaderboard-player" role="cell">
+                  <b>{player.username}</b>
+                  <small>{player.rating} rating · {player.wins} wins · {player.totalPoints} pts</small>
+                </span>
+                <strong role="cell">
+                  {metric === 'rating' ? player.rating
+                    : metric === 'wins' ? player.wins
+                      : metric === 'winRate' ? `${Math.round(player.winRate * 100)}%`
+                        : player.totalPoints}
+                </strong>
+                <span role="cell">{player.gamesPlayed}</span>
+              </div>
+            ))}
+          </div>
+        )}
+        <p className="leaderboard-footnote">Rating uses Elo updates. Win rate is wins divided by completed games. Points are stack-scoring points earned in multiplayer rounds.</p>
+      </div>
+    </section>
+  )
+}
 
 const pipLayouts = {
   A: [[50, 50]],
@@ -309,10 +645,15 @@ function clearMultiplayerSession() {
 
 function App() {
   const roomFromUrl = new URLSearchParams(window.location.search).get('room')?.trim().toUpperCase()
+  const apiUrl = getApiUrl(window.location, import.meta.env.VITE_API_URL, import.meta.env.PROD)
   const [savedSession] = useState(() => {
     const session = readMultiplayerSession()
     return session && (!roomFromUrl || session.roomCode === roomFromUrl) ? session : null
   })
+  const [accountReady, setAccountReady] = useState(false)
+  const [account, setAccount] = useState(null)
+  const [googleLoginEnabled, setGoogleLoginEnabled] = useState(false)
+  const [accountServiceError, setAccountServiceError] = useState('')
   const [screen, setScreen] = useState(() => savedSession ? 'lobby' : 'landing')
   const screenFromHistoryRef = useRef(false)
   const winnerModalAutoShownRef = useRef(false)
@@ -338,11 +679,10 @@ function App() {
     }
   }, [screen])
 
-  const [playerCount, setPlayerCount] = useState(4)
   const [singlePlayerCount, setSinglePlayerCount] = useState(2)
   const [singlePlayerJokerMode, setSinglePlayerJokerMode] = useState('blind')
   const [jokerMode, setJokerMode] = useState('seen')
-  const [playerId] = useState(() => savedSession?.playerId ?? createPlayerId())
+  const [playerId, setPlayerId] = useState(() => savedSession?.playerId ?? createPlayerId())
   const [playerName, setPlayerName] = useState(() => savedSession?.playerName ?? '')
   const playerNameRef = useRef(playerName)
   const [roomCode, setRoomCode] = useState(() => savedSession?.roomCode || roomFromUrl || 'NOVA-4821')
@@ -367,11 +707,236 @@ function App() {
   const [connectionStatus, setConnectionStatus] = useState('connecting')
   const [reconnectAttempt, setReconnectAttempt] = useState(0)
   const [serverState, setServerState] = useState({ playerCount: 1, activePlayerId: null, phase: 'draw', scores: {} })
+  const [chatMessages, setChatMessages] = useState([])
+  const [chatBubbles, setChatBubbles] = useState(() => new Map())
+  const [chatInput, setChatInput] = useState('')
+  const [chatDrawerOpen, setChatDrawerOpen] = useState(false)
+  const [commsDrawerTab, setCommsDrawerTab] = useState('chat')
+  const [musicState, setMusicState] = useState(null)
+  const [sharedMusicUrl, setSharedMusicUrl] = useState('')
+  const [winningSongUrl, setWinningSongUrl] = useState('')
+  const [musicError, setMusicError] = useState('')
+  const [voiceEnabled, setVoiceEnabled] = useState(false)
+  const [microphoneMuted, setMicrophoneMuted] = useState(false)
+  const [muteAllVoice, setMuteAllVoice] = useState(false)
+  const [muteAllChat, setMuteAllChat] = useState(false)
+  const [mutedVoicePlayerIds, setMutedVoicePlayerIds] = useState(() => new Set())
+  const [mutedChatPlayerIds, setMutedChatPlayerIds] = useState(() => new Set())
+  const [voicePlayerIds, setVoicePlayerIds] = useState([])
+  const [remoteAudioStreams, setRemoteAudioStreams] = useState([])
   const socketRef = useRef(null)
   const joinedRef = useRef(false)
   const retryNowRef = useRef(null)
   const pendingRoomConfigurationRef = useRef(null)
   const previousRoomStateRef = useRef(null)
+  const chatScrollRef = useRef(null)
+  const chatBubbleTimersRef = useRef(new Map())
+  const localAudioStreamRef = useRef(null)
+  const peerConnectionsRef = useRef(new Map())
+  const pendingIceCandidatesRef = useRef(new Map())
+  const voiceEnabledRef = useRef(false)
+  const voiceStatusSocketRef = useRef(null)
+  const muteAllChatRef = useRef(muteAllChat)
+  const mutedChatPlayerIdsRef = useRef(mutedChatPlayerIds)
+  useEffect(() => {
+    muteAllChatRef.current = muteAllChat
+    mutedChatPlayerIdsRef.current = mutedChatPlayerIds
+  }, [muteAllChat, mutedChatPlayerIds])
+
+  function sendRoomMessage(type, payload) {
+    const socket = socketRef.current
+    if (!joinedRef.current || !socket || socket.readyState !== WebSocket.OPEN) return false
+    socket.send(JSON.stringify({ type, payload }))
+    return true
+  }
+
+  function submitSharedMusic(event) {
+    event.preventDefault()
+    const videoId = getYouTubeVideoId(sharedMusicUrl)
+    if (!videoId) {
+      setMusicError('Paste a valid YouTube video link.')
+      return
+    }
+    if (!sendRoomMessage('start_music', { videoId })) {
+      setMusicError('Reconnect to the room before starting music.')
+      return
+    }
+    setSharedMusicUrl('')
+    setMusicError('')
+  }
+
+  function submitWinningSong(event) {
+    event.preventDefault()
+    const videoId = getYouTubeVideoId(winningSongUrl)
+    if (!videoId) {
+      setMusicError('Paste a valid YouTube video link for your winning song.')
+      return
+    }
+    if (!sendRoomMessage('set_winning_song', { videoId })) {
+      setMusicError('Reconnect to the room before saving your winning song.')
+      return
+    }
+    setWinningSongUrl('')
+    setMusicError('')
+  }
+
+  function controlSharedMusic(action) {
+    if (!musicState?.videoId) return
+    const positionSeconds = musicState.isPlaying && musicState.startedAt
+      ? musicState.positionSeconds + Math.max(0, Math.floor((Date.now() - musicState.startedAt) / 1000))
+      : musicState.positionSeconds
+    if (!sendRoomMessage('control_music', { action, positionSeconds })) {
+      setMusicError('Reconnect to the room before changing playback.')
+      return
+    }
+    setMusicError('')
+  }
+
+  function closePeerConnection(peerId) {
+    const connection = peerConnectionsRef.current.get(peerId)
+    if (connection) {
+      connection.onicecandidate = null
+      connection.ontrack = null
+      connection.close()
+      peerConnectionsRef.current.delete(peerId)
+    }
+    pendingIceCandidatesRef.current.delete(peerId)
+    setRemoteAudioStreams((streams) => streams.filter((item) => item.playerId !== peerId))
+  }
+
+  function closeAllPeerConnections() {
+    for (const peerId of peerConnectionsRef.current.keys()) {
+      closePeerConnection(peerId)
+    }
+  }
+
+  function stopVoice() {
+    voiceEnabledRef.current = false
+    sendRoomMessage('voice_status', { enabled: false })
+    localAudioStreamRef.current?.getTracks().forEach((track) => track.stop())
+    localAudioStreamRef.current = null
+    closeAllPeerConnections()
+    setVoiceEnabled(false)
+    setMicrophoneMuted(false)
+  }
+
+  function toggleMicrophone() {
+    if (!voiceEnabledRef.current) return
+    const nextMuted = !microphoneMuted
+    localAudioStreamRef.current?.getAudioTracks().forEach((track) => {
+      track.enabled = !nextMuted
+    })
+    setMicrophoneMuted(nextMuted)
+  }
+
+  async function toggleVoice() {
+    if (voiceEnabledRef.current) {
+      stopVoice()
+      return
+    }
+    if (connectionStatus !== 'connected' || !navigator.mediaDevices?.getUserMedia || typeof RTCPeerConnection === 'undefined') {
+      setToast('Voice needs a live room connection, microphone access, and a browser with WebRTC support.')
+      return
+    }
+
+    try {
+      getIceServers()
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      if (!joinedRef.current || socketRef.current?.readyState !== WebSocket.OPEN) {
+        stream.getTracks().forEach((track) => track.stop())
+        setToast('The room connection was lost before voice could start.')
+        return
+      }
+      localAudioStreamRef.current = stream
+      voiceEnabledRef.current = true
+      setVoiceEnabled(true)
+      setMicrophoneMuted(false)
+      if (!sendRoomMessage('voice_status', { enabled: true })) {
+        stopVoice()
+        setToast('Unable to enable voice while disconnected.')
+      }
+    } catch (error) {
+      console.warn('Unable to access the microphone or voice settings.', error)
+      setToast(error instanceof SyntaxError || (error instanceof Error && error.message.includes('VITE_ICE_SERVERS'))
+        ? 'Voice ICE server settings are invalid.'
+        : 'Microphone access was denied or unavailable.')
+    }
+  }
+
+  function createPeerConnection(peerId) {
+    const existing = peerConnectionsRef.current.get(peerId)
+    if (existing) return existing
+
+    const connection = new RTCPeerConnection({ iceServers: getIceServers() })
+    peerConnectionsRef.current.set(peerId, connection)
+    const stream = localAudioStreamRef.current
+    stream?.getAudioTracks().forEach((track) => connection.addTrack(track, stream))
+    connection.onicecandidate = (event) => {
+      if (event.candidate) {
+        sendRoomMessage('rtc_signal', {
+          targetId: peerId,
+          signal: { type: 'ice', candidate: event.candidate.toJSON() },
+        })
+      }
+    }
+    connection.ontrack = (event) => {
+      const remoteStream = event.streams[0]
+      if (!remoteStream) return
+      setRemoteAudioStreams((streams) => [
+        ...streams.filter((item) => item.playerId !== peerId),
+        { playerId: peerId, stream: remoteStream },
+      ])
+    }
+    connection.onconnectionstatechange = () => {
+      if (connection.connectionState === 'failed') {
+        setToast('Voice connection failed. Check your network or ICE server settings.')
+      }
+    }
+    return connection
+  }
+
+  async function handleRtcSignal(message) {
+    if (!voiceEnabledRef.current || typeof message.from !== 'string') return
+
+    try {
+      const connection = createPeerConnection(message.from)
+      const signal = message.signal
+      if (signal.type === 'ice') {
+        const candidate = new RTCIceCandidate(signal.candidate)
+        if (connection.remoteDescription) {
+          await connection.addIceCandidate(candidate)
+        } else {
+          const queued = pendingIceCandidatesRef.current.get(message.from) ?? []
+          queued.push(candidate)
+          pendingIceCandidatesRef.current.set(message.from, queued)
+        }
+        return
+      }
+
+      await connection.setRemoteDescription(new RTCSessionDescription({
+        type: signal.type,
+        sdp: signal.sdp,
+      }))
+      const queuedCandidates = pendingIceCandidatesRef.current.get(message.from) ?? []
+      for (const candidate of queuedCandidates) {
+        await connection.addIceCandidate(candidate)
+      }
+      pendingIceCandidatesRef.current.delete(message.from)
+
+      if (signal.type === 'offer') {
+        const answer = await connection.createAnswer()
+        await connection.setLocalDescription(answer)
+        sendRoomMessage('rtc_signal', {
+          targetId: message.from,
+          signal: { type: 'answer', sdp: connection.localDescription.sdp },
+        })
+      }
+    } catch (error) {
+      console.warn('Unable to establish a voice connection.', error)
+      setToast('Unable to connect voice. Check your microphone permission and network settings.')
+    }
+  }
+
   const [discardAnimation, setDiscardAnimation] = useState(null)
   const [reshuffleAnimation, setReshuffleAnimation] = useState(false)
   const [isDealing, setIsDealing] = useState(false)
@@ -448,10 +1013,122 @@ function App() {
 
   const currentPlayer = game?.players[game.activeIndex]
   const myPlayer = game?.players.find((player) => player.id === playerId)
+  const myWinningSong = myPlayer?.winningSong ?? null
   const currentHand = myPlayer?.hand ?? []
   const shouldConnectToRoom = !game?.isSinglePlayer
     && ['lobby', 'table', 'winner'].includes(screen)
     && playerName.trim().length > 0
+    && accountReady
+
+  useEffect(() => {
+    let active = true
+    Promise.allSettled([
+      apiRequest(apiUrl, '/api/auth/config'),
+      apiRequest(apiUrl, '/api/auth/me'),
+    ]).then(([configResult, accountResult]) => {
+      if (!active) return
+      if (configResult.status === 'fulfilled') {
+        setGoogleLoginEnabled(Boolean(configResult.value.googleLoginEnabled))
+      } else {
+        setAccountServiceError(configResult.reason.message)
+      }
+      if (accountResult.status === 'fulfilled') {
+        const user = accountResult.value.user
+        if (user) {
+          const displayName = savedSession?.playerId === user.id
+            ? savedSession.playerName
+            : user.username
+          setAccount(user)
+          setPlayerId(user.id)
+          playerNameRef.current = displayName
+          setPlayerName(displayName)
+        }
+      } else {
+        setAccountServiceError(accountResult.reason.message)
+      }
+    }).finally(() => {
+      if (active) setAccountReady(true)
+    })
+    return () => { active = false }
+  }, [apiUrl, savedSession])
+
+  useEffect(() => {
+    if (!account?.id || !game?.winner || game.isSinglePlayer) return undefined
+    let active = true
+    apiRequest(apiUrl, '/api/auth/me')
+      .then((result) => {
+        if (active && result.user) setAccount(result.user)
+      })
+      .catch((error) => {
+        if (!active) return
+        console.warn('Unable to refresh the completed match profile.', error)
+        setToast('Match finished, but your profile could not be refreshed.')
+      })
+    return () => { active = false }
+  }, [apiUrl, account?.id, game?.winner, game?.isSinglePlayer])
+
+  useEffect(() => {
+    const peers = voiceEnabled && connectionStatus === 'connected' && screen === 'table' && !game?.isSinglePlayer
+      ? voicePlayerIds.filter((peerId) => peerId !== playerId)
+      : []
+    const activePeers = new Set(peers)
+
+    for (const peerId of peerConnectionsRef.current.keys()) {
+      if (!activePeers.has(peerId)) closePeerConnection(peerId)
+    }
+
+    for (const peerId of peers) {
+      if (playerId.localeCompare(peerId) <= 0 || peerConnectionsRef.current.has(peerId)) continue
+      try {
+        const connection = createPeerConnection(peerId)
+        void connection.createOffer()
+          .then((offer) => connection.setLocalDescription(offer))
+          .then(() => {
+            if (
+              voiceEnabledRef.current
+              && peerConnectionsRef.current.get(peerId) === connection
+              && connection.localDescription
+            ) {
+              sendRoomMessage('rtc_signal', {
+                targetId: peerId,
+                signal: { type: 'offer', sdp: connection.localDescription.sdp },
+              })
+            }
+          })
+          .catch((error) => {
+            console.warn('Unable to start the voice connection.', error)
+            setToast('Unable to start voice. Check your network or ICE server settings.')
+          })
+      } catch (error) {
+        console.warn('Unable to configure the voice connection.', error)
+        setToast('Voice ICE server settings are invalid.')
+      }
+    }
+  }, [voiceEnabled, voicePlayerIds, connectionStatus, screen, game?.isSinglePlayer, playerId])
+
+  useEffect(() => {
+    if (screen !== 'table' || game?.isSinglePlayer) {
+      if (voiceEnabledRef.current) stopVoice()
+    }
+  }, [screen, game?.isSinglePlayer])
+
+  useEffect(() => () => {
+    sendRoomMessage('voice_status', { enabled: false })
+    localAudioStreamRef.current?.getTracks().forEach((track) => track.stop())
+    for (const connection of peerConnectionsRef.current.values()) connection.close()
+    peerConnectionsRef.current.clear()
+    pendingIceCandidatesRef.current.clear()
+  }, [])
+
+  useEffect(() => {
+    if (!chatScrollRef.current) return
+    chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight
+  }, [chatMessages])
+
+  useEffect(() => () => {
+    for (const timer of chatBubbleTimersRef.current.values()) window.clearTimeout(timer)
+    chatBubbleTimersRef.current.clear()
+  }, [])
 
   useEffect(() => {
     if (screen !== 'table' || !handScrollRef.current) return
@@ -474,6 +1151,11 @@ function App() {
   const canActThisTurn = !game?.winner
     && (Boolean(game && currentPlayer && canPlayerAct(game, playerId)) || (isMyTurn && game?.phase === 'play'))
   const isConnected = connectionStatus === 'connected'
+  const otherPlayers = game?.players?.filter((player) => player.id !== playerId) ?? []
+  const winnerSongUrl = myWinningSong ? `https://youtu.be/${myWinningSong.videoId}` : ''
+  const visibleChatMessages = chatMessages.filter((message) => (
+    message.playerId === playerId || !isChatMuted(message.playerId, muteAllChat, mutedChatPlayerIds)
+  ))
   const canUseTurnActions = Boolean(game?.isSinglePlayer || isConnected)
   const canDrawThisTurn = canUseTurnActions && isMyTurn && !game?.winner && canDrawCardThisTurn(game)
   const canPlayStack = Boolean(canUseTurnActions && !game?.winner && canPlayStackThisTurn(game) && isMyTurn)
@@ -550,6 +1232,26 @@ function App() {
           if (!Array.isArray(message.players) || !message.players.some((player) => player.id === playerId)) {
             return
           }
+          setChatMessages(Array.isArray(message.chatMessages) ? message.chatMessages : [])
+          setVoicePlayerIds(message.players.filter((player) => player.voiceEnabled).map((player) => player.id))
+          setMusicState((currentMusic) => {
+            const incomingMusic = message.music ?? null
+            if (
+              currentMusic?.videoId === incomingMusic?.videoId
+              && currentMusic?.isPlaying === incomingMusic?.isPlaying
+              && currentMusic?.startedAt === incomingMusic?.startedAt
+              && currentMusic?.positionSeconds === incomingMusic?.positionSeconds
+              && currentMusic?.updatedBy === incomingMusic?.updatedBy
+            ) return currentMusic
+            return incomingMusic
+              ? {
+                ...incomingMusic,
+                startPositionSeconds: incomingMusic.isPlaying && incomingMusic.startedAt
+                  ? incomingMusic.positionSeconds + Math.max(0, Math.floor((Date.now() - incomingMusic.startedAt) / 1000))
+                  : incomingMusic.positionSeconds,
+              }
+              : null
+          })
           const previousRoomState = previousRoomStateRef.current
           const discardedCard = message.discard?.[0]
           if (
@@ -601,6 +1303,11 @@ function App() {
             hasPlayedStackThisTurn: Boolean(message.hasPlayedStackThisTurn),
           })
 
+          if (voiceEnabledRef.current && voiceStatusSocketRef.current !== socket) {
+            voiceStatusSocketRef.current = socket
+            sendRoomMessage('voice_status', { enabled: true })
+          }
+
           if (Array.isArray(message.players) && message.players.length > 0) {
             setGame((current) => {
               if (!current) return current
@@ -609,6 +1316,7 @@ function App() {
                 name: serverPlayer.name,
                 initials: serverPlayer.initials,
                 color: serverPlayer.color,
+                winningSong: serverPlayer.winningSong ?? null,
                 hand: serverPlayer.id === playerId
                   ? serverPlayer.hand ?? []
                   : Array.from({ length: serverPlayer.handCount ?? 0 }, (_, index) => ({ id: `hidden-${serverPlayer.id}-${index}` })),
@@ -644,6 +1352,9 @@ function App() {
         }
 
         if (message.type === 'error') {
+          if (message.code === 'INVALID_MUSIC_TRACK' || message.code === 'NO_MUSIC_TRACK') {
+            setMusicError(message.message || 'The room could not update music.')
+          }
           setToast(message.message || 'The table rejected your move.')
           if (!joinedRef.current) {
             retryStopped = ['ROOM_FULL', 'INVALID_ROOM_ID', 'INVALID_PLAYER_ID'].includes(message.code)
@@ -652,6 +1363,18 @@ function App() {
             socket?.close()
           }
         }
+
+        if (message.type === 'chat_message' && message.message?.id) {
+          setChatMessages((messages) => {
+            if (messages.some((chatMessage) => chatMessage.id === message.message.id)) return messages
+            return [...messages, message.message].slice(-50)
+          })
+          if (!muteAllChatRef.current && !mutedChatPlayerIdsRef.current.has(message.message.playerId)) {
+            showChatBubble(message.message, setChatBubbles, chatBubbleTimersRef)
+          }
+        }
+
+        if (message.type === 'rtc_signal') void handleRtcSignal(message)
       } catch {
         setToast('Received an invalid room update.')
       }
@@ -696,6 +1419,8 @@ function App() {
         if (!isCurrentSocket(socket)) return
         joinedRef.current = false
         socketRef.current = null
+        voiceStatusSocketRef.current = null
+        if (voiceEnabledRef.current) stopVoice()
         scheduleReconnect()
       })
     }
@@ -910,7 +1635,29 @@ function App() {
     return true
   }
 
-  const startGame = (countOverride = playerCount, modeOverride = jokerMode) => {
+  const handleAuthenticated = (user) => {
+    setAccount(user)
+    setPlayerId(user.id)
+    playerNameRef.current = user.username
+    setPlayerName(user.username)
+    setScreen('landing')
+  }
+
+  const logoutAccount = async () => {
+    try {
+      await apiRequest(apiUrl, '/api/auth/logout', { method: 'POST' })
+      clearMultiplayerSession()
+      setAccount(null)
+      setPlayerId(createPlayerId())
+      playerNameRef.current = ''
+      setPlayerName('')
+      setScreen('landing')
+    } catch (error) {
+      setToast(error.message)
+    }
+  }
+
+  const startGame = (modeOverride = jokerMode) => {
     const normalizedPlayerName = playerNameRef.current.trim()
     if (!normalizedPlayerName) {
       setToast('Enter your name before creating a table.')
@@ -919,9 +1666,9 @@ function App() {
     playerNameRef.current = normalizedPlayerName
     setPlayerName(normalizedPlayerName)
     const nextRoomCode = (roomCodeInput || 'NOVA-4821').trim().toUpperCase().replace(/\s+/g, '-')
-    const configuration = { playerCount: countOverride, jokerMode: modeOverride }
+    const configuration = { playerCount: 4, jokerMode: modeOverride }
     saveMultiplayerSession({ playerId, playerName: normalizedPlayerName, roomCode: nextRoomCode })
-    const nextGame = createGameState(countOverride, modeOverride, { playerId, playerName: normalizedPlayerName })
+    const nextGame = createGameState(4, modeOverride, { playerId, playerName: normalizedPlayerName })
     nextGame.room = nextRoomCode
     setGame(nextGame)
     setIsJokerPeekOpen(false)
@@ -947,6 +1694,10 @@ function App() {
   }
 
   const goBack = () => {
+    if (screen === 'account' || screen === 'leaderboard') {
+      setScreen('landing')
+      return
+    }
     if (screen === 'winner') {
       setScreen('table')
       return
@@ -1485,6 +2236,7 @@ function App() {
       ...player,
       seat: getRelativeSeat(game.players, playerId, player.id),
     })) ?? []
+  const myLatestChatMessage = chatBubbles.get(playerId)
   const jokerIsVisible = game && (
     game.jokerVisible || canSeeJoker(game.jokerMode, playerId, game.jokerSeenBy)
   )
@@ -1558,6 +2310,27 @@ function App() {
               <p>Bring your friends or take on the table solo.</p>
             </div>
 
+            {account ? (
+              <section className="landing-account-card" aria-label="Player account">
+                <div className="account-card-identity">
+                  <span className="account-card-avatar">{getPlayerInitials(account.username)}</span>
+                  <div><b>{account.username}</b><small>Rank #{account.rank} · {account.rating} rating</small></div>
+                </div>
+                <div className="account-card-stats">
+                  <span><Wallet size={14} /> {account.balance} credits</span>
+                  <span><Trophy size={14} /> {account.wins}/{account.gamesPlayed} wins</span>
+                  <span><Star size={14} /> {Math.round(account.winRate * 100)}% · {account.totalPoints} pts</span>
+                </div>
+                <div className="account-card-actions">
+                  <button className="secondary-button" onClick={() => setScreen('leaderboard')}><BarChart3 size={15} /> Rankings</button>
+                  <button className="ghost-button" onClick={() => void logoutAccount()}><LogOut size={15} /> Sign out</button>
+                </div>
+              </section>
+            ) : null}
+            {accountServiceError && !account && (
+              <p className="account-service-note" role="status">Accounts are unavailable: {accountServiceError}</p>
+            )}
+
             <div className="landing-grid">
               <section className="panel panel-strong multiplayer-panel">
                 <div className="eyebrow">PLAY WITH FRIENDS</div>
@@ -1591,6 +2364,16 @@ function App() {
                 </button>
               </section>
             </div>
+            {!account && (
+              <div className="landing-account-actions">
+                <button className="landing-leaderboard-button" onClick={() => setScreen('leaderboard')}>
+                  <BarChart3 size={17} /> Leaderboard
+                </button>
+                <button className="landing-signin-button" onClick={() => setScreen('account')}>
+                  <LogIn size={16} /> Sign in or create account
+                </button>
+              </div>
+            )}
             <footer className="landing-footer"><span>FISS</span> · GOOD CARDS. GOOD COMPANY.</footer>
           </div>
         </section>
@@ -1610,19 +2393,10 @@ function App() {
             <div className="setup-heading">
               <div className="eyebrow">CREATE A TABLE</div>
               <h1>Create your table</h1>
-              <p>Set the table size and choose a room name to share.</p>
+              <p>Choose your joker rules and a room name to share.</p>
             </div>
 
             <div className="field-grid">
-              <label className="field">
-                <span>Number of players</span>
-                <select value={playerCount} onChange={(event) => setPlayerCount(Number(event.target.value))}>
-                  <option value={2}>2 players</option>
-                  <option value={3}>3 players</option>
-                  <option value={4}>4 players</option>
-                </select>
-              </label>
-
               <label className="field">
                 <span>Joker mode</span>
                 <select value={jokerMode} onChange={(event) => setJokerMode(event.target.value)}>
@@ -1652,7 +2426,7 @@ function App() {
               <input className="room-code-field" value={roomCodeInput} onChange={(event) => setRoomCodeInput(event.target.value.toUpperCase())} placeholder="NOVA-4821" />
             </label>
 
-            <button className="primary-button full setup-submit" onClick={() => startGame(playerCount, jokerMode)}>
+            <button className="primary-button full setup-submit" onClick={() => startGame(jokerMode)}>
               <Zap size={16} /> Create room
             </button>
           </div>
@@ -1723,6 +2497,19 @@ function App() {
             </button>
           </div>
         </section>
+      )}
+
+      {screen === 'account' && (
+        <AccountScreen
+          apiUrl={apiUrl}
+          googleLoginEnabled={googleLoginEnabled}
+          onAuthenticated={handleAuthenticated}
+          onBack={goBack}
+        />
+      )}
+
+      {screen === 'leaderboard' && (
+        <LeaderboardScreen apiUrl={apiUrl} onBack={goBack} />
       )}
 
       {screen === 'lobby' && game && (
@@ -1802,30 +2589,43 @@ function App() {
               </div>
             )}
             <div className="opponent-row" aria-label="Opponents">
-              {opponents.map((player) => (
-                <div key={player.id} className={`opponent-seat seat-${player.seat} ${player.id === game.players[game.activeIndex]?.id ? 'active' : ''}`}>
-                  <span className={`avatar avatar-${player.color}`}>{player.initials}</span>
-                  <span className="opponent-info">
-                    <b>{player.name}</b>
-                    <span className="opponent-card-backs" role="img" aria-label={`${player.hand.length} cards face down`}>
-                      {player.hand.map((card, index) => (
-                        <span
-                          className="opponent-card-back"
-                          key={card.id}
-                          style={{
-                            left: `${Math.min(index * 5, 45)}px`,
-                            zIndex: index,
-                            '--card-index': index,
-                            '--deal-delay': `${(index * game.players.length + game.players.findIndex((dealPlayer) => dealPlayer.id === player.id)) * DEAL_CARD_INTERVAL_MS}ms`,
-                          }}
-                          aria-hidden="true"
-                        />
-                      ))}
+              {opponents.map((player) => {
+                const latestMessage = isChatMuted(player.id, muteAllChat, mutedChatPlayerIds)
+                  ? null
+                  : chatBubbles.get(player.id)
+                return (
+                  <div key={player.id} className={`opponent-seat seat-${player.seat}${!game.winner && currentPlayer?.id === player.id ? ' is-active-turn' : ''}`}>
+                    <span className="player-chat-anchor">
+                      <span className={`avatar avatar-${player.color}`}>{player.initials}</span>
+                      {latestMessage && (
+                        <span className="player-chat-bubble" title={latestMessage.text}>
+                          {latestMessage.text}
+                        </span>
+                      )}
                     </span>
-                  </span>
-                  {player.id === game.players[game.activeIndex]?.id && <span className="seat-turn">TURN</span>}
-                </div>
-              ))}
+                    <span className="opponent-info">
+                      <b>{player.name}</b>
+                      <span className="opponent-card-backs" role="img" aria-label={`${player.hand.length} cards face down`}>
+                        {player.hand.map((card, index) => (
+                          <span
+                            className="opponent-card-back"
+                            key={card.id}
+                            style={{
+                              left: `${Math.min(index * 5, 45)}px`,
+                              zIndex: index,
+                              '--card-index': index,
+                              '--fan-rotation': `${player.hand.length > 1 ? (index / (player.hand.length - 1) * 2 - 1) * 8 : 0}deg`,
+                              '--fan-lift': `${player.hand.length > 1 ? -3 * (1 - (index / (player.hand.length - 1) * 2 - 1) ** 2) : 0}px`,
+                              '--deal-delay': `${(index * game.players.length + game.players.findIndex((dealPlayer) => dealPlayer.id === player.id)) * DEAL_CARD_INTERVAL_MS}ms`,
+                            }}
+                            aria-hidden="true"
+                          />
+                        ))}
+                      </span>
+                    </span>
+                  </div>
+                )
+              })}
             </div>
 
             <div
@@ -2102,9 +2902,19 @@ function App() {
               <div className="felt-ornament" aria-hidden="true">F</div>
             </div>
 
-            <section className="player-hand" aria-label="Your hand">
+            <section className={`player-hand${isMyTurn && !game.winner ? ' is-active-turn' : ''}`} aria-label="Your hand">
               <div className="hand-heading">
-                <div className="you-label"><span className={`avatar avatar-${myPlayer?.color ?? 'mint'}`}>{myPlayer?.initials ?? 'YOU'}</span><b>Your hand</b><span className="hand-count">{currentHand.length}</span></div>
+                <div className="you-label">
+                  <span className="player-chat-anchor">
+                    <span className={`avatar avatar-${myPlayer?.color ?? 'mint'}`}>{myPlayer?.initials ?? 'YOU'}</span>
+                  {myLatestChatMessage && (
+                      <span className="player-chat-bubble" title={myLatestChatMessage.text}>
+                        {myLatestChatMessage.text}
+                      </span>
+                    )}
+                  </span>
+                  <b>Your hand</b><span className="hand-count">{currentHand.length}</span>
+                </div>
                 {shouldRunTurnTimer && (
                   <HandTurnTimer onExpire={autoDiscardTimedOutTurn} />
                 )}
@@ -2239,6 +3049,316 @@ function App() {
               </div>
             </section>
           </section>
+          {!game.isSinglePlayer && (
+            <>
+              {!chatDrawerOpen && (
+                <>
+                  <button
+                    type="button"
+                    className={`music-drawer-toggle${musicState?.isPlaying ? ' is-playing' : ''}`}
+                    onClick={() => {
+                      setCommsDrawerTab('music')
+                      setChatDrawerOpen(true)
+                    }}
+                    aria-label="Open room music"
+                    aria-expanded="false"
+                    aria-controls="room-chat-drawer"
+                    title="Room music"
+                  >
+                    <Music2 size={21} />
+                  </button>
+                  <button
+                    type="button"
+                    className="chat-drawer-toggle"
+                    onClick={() => {
+                      setCommsDrawerTab('chat')
+                      setChatDrawerOpen(true)
+                    }}
+                    aria-label="Open chat"
+                    aria-expanded="false"
+                    aria-controls="room-chat-drawer"
+                  >
+                    <MessageCircle size={21} />
+                  </button>
+                </>
+              )}
+              {chatDrawerOpen && (
+                <button
+                  type="button"
+                  className="chat-drawer-backdrop"
+                  onClick={() => setChatDrawerOpen(false)}
+                  aria-label="Close chat"
+                />
+              )}
+              <aside
+                id="room-chat-drawer"
+                className={`comms-drawer${chatDrawerOpen ? ' is-open' : ''}`}
+                aria-label="Room chat and music"
+                aria-hidden={!chatDrawerOpen}
+              >
+                <section className="comms-panel">
+                  <nav className="comms-drawer-tabs" aria-label="Room communication">
+                    <button
+                      type="button"
+                      className={commsDrawerTab === 'chat' ? 'is-active' : ''}
+                      onClick={() => setCommsDrawerTab('chat')}
+                      aria-pressed={commsDrawerTab === 'chat'}
+                    >
+                      <MessageCircle size={14} /> Chat
+                    </button>
+                    <button
+                      type="button"
+                      className={commsDrawerTab === 'music' ? 'is-active' : ''}
+                      onClick={() => setCommsDrawerTab('music')}
+                      aria-pressed={commsDrawerTab === 'music'}
+                    >
+                      <Music2 size={14} /> Music
+                    </button>
+                  </nav>
+                  <header className="comms-heading">
+                    <div>
+                      <span className="comms-kicker">
+                        {commsDrawerTab === 'music' ? <Music2 size={13} /> : <MessageCircle size={13} />}
+                        {commsDrawerTab === 'music' ? 'ROOM MUSIC' : 'TABLE CHAT'}
+                      </span>
+                      <p>{commsDrawerTab === 'music'
+                        ? 'One soundtrack, shared around the table'
+                        : voiceEnabled ? 'Your microphone is live' : 'Keep in touch with your table'}</p>
+                    </div>
+                    <div className="voice-actions">
+                      {commsDrawerTab === 'chat' && voiceEnabled && (
+                        <button
+                          type="button"
+                          className={`voice-mute-toggle${microphoneMuted ? ' is-muted' : ''}`}
+                          onClick={toggleMicrophone}
+                          aria-pressed={microphoneMuted}
+                          aria-label={microphoneMuted ? 'Unmute microphone' : 'Mute microphone'}
+                        >
+                          {microphoneMuted ? <MicOff size={15} /> : <Mic size={15} />}
+                          {microphoneMuted ? 'Unmute' : 'Mute'}
+                        </button>
+                      )}
+                      {commsDrawerTab === 'chat' && <button
+                        type="button"
+                        className={`voice-toggle${voiceEnabled ? ' is-live' : ''}`}
+                        onClick={() => void toggleVoice()}
+                        aria-pressed={voiceEnabled}
+                        aria-label={voiceEnabled ? 'Leave voice chat' : 'Join voice chat'}
+                        disabled={!isConnected}
+                      >
+                        {voiceEnabled ? <MicOff size={16} /> : <Mic size={16} />}
+                        {voiceEnabled ? 'Leave voice' : 'Join voice'}
+                      </button>}
+                      <button
+                        type="button"
+                        className="chat-drawer-close"
+                        onClick={() => setChatDrawerOpen(false)}
+                        aria-label="Close chat"
+                      >
+                        <X size={17} />
+                      </button>
+                    </div>
+                  </header>
+                  <div className={`comms-view${commsDrawerTab === 'chat' ? ' is-active' : ''}`} aria-hidden={commsDrawerTab !== 'chat'}>
+                  <div className="comms-mute-controls" aria-label="Room mute controls">
+                    <button
+                      type="button"
+                      className={`comms-mute-button${muteAllVoice ? ' is-muted' : ''}`}
+                      onClick={() => setMuteAllVoice((muted) => !muted)}
+                      aria-pressed={muteAllVoice}
+                    >
+                      {muteAllVoice ? <VolumeX size={14} /> : <Volume2 size={14} />}
+                      {muteAllVoice ? 'Unmute all voice' : 'Mute all voice'}
+                    </button>
+                    <button
+                      type="button"
+                      className={`comms-mute-button${muteAllChat ? ' is-muted' : ''}`}
+                      onClick={() => setMuteAllChat((muted) => !muted)}
+                      aria-pressed={muteAllChat}
+                    >
+                      <MessageCircle size={14} />
+                      {muteAllChat ? 'Unmute all chat' : 'Mute all chat'}
+                    </button>
+                  </div>
+                  <details className="comms-member-controls">
+                    <summary>Mute specific members <span>{otherPlayers.length}</span></summary>
+                    <div className="comms-member-list">
+                      {otherPlayers.length === 0 ? (
+                        <p>No other members yet.</p>
+                      ) : otherPlayers.map((member) => {
+                        const voiceMuted = mutedVoicePlayerIds.has(member.id)
+                        const chatMuted = mutedChatPlayerIds.has(member.id)
+                        return (
+                          <div className="comms-member-row" key={member.id}>
+                            <b>{member.name}</b>
+                            <button
+                              type="button"
+                              className={`comms-member-mute${voiceMuted ? ' is-muted' : ''}`}
+                              onClick={() => togglePlayerMute(member.id, setMutedVoicePlayerIds)}
+                              aria-pressed={voiceMuted}
+                              aria-label={`${voiceMuted ? 'Unmute' : 'Mute'} ${member.name}'s voice`}
+                              title={`${voiceMuted ? 'Unmute' : 'Mute'} ${member.name}'s voice`}
+                            >
+                              {voiceMuted ? <VolumeX size={14} /> : <Volume2 size={14} />}
+                              Voice
+                            </button>
+                            <button
+                              type="button"
+                              className={`comms-member-mute${chatMuted ? ' is-muted' : ''}`}
+                              onClick={() => togglePlayerMute(member.id, setMutedChatPlayerIds)}
+                              aria-pressed={chatMuted}
+                              aria-label={`${chatMuted ? 'Unmute' : 'Mute'} ${member.name}'s chat`}
+                              title={`${chatMuted ? 'Unmute' : 'Mute'} ${member.name}'s chat`}
+                            >
+                              <MessageCircle size={14} />
+                              Chat
+                            </button>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </details>
+                  <div className="comms-messages" ref={chatScrollRef} aria-live="polite" aria-relevant="additions">
+                    {visibleChatMessages.length === 0 ? (
+                      <p className="comms-empty">Say hello to the table.</p>
+                    ) : visibleChatMessages.map((chatMessage) => (
+                      <article className={`chat-message${chatMessage.playerId === playerId ? ' is-you' : ''}`} key={chatMessage.id}>
+                        <div className="chat-message-meta">
+                          <b>{chatMessage.playerId === playerId ? 'You' : chatMessage.name}</b>
+                          <time dateTime={chatMessage.createdAt}>
+                            {new Date(chatMessage.createdAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}
+                          </time>
+                        </div>
+                        <p>{chatMessage.text}</p>
+                      </article>
+                    ))}
+                  </div>
+                  <form className="comms-form" onSubmit={(event) => {
+                    event.preventDefault()
+                    const text = chatInput.trim()
+                    if (!text) return
+                    if (!sendRoomMessage('chat_send', { text })) {
+                      setToast('Wait until the room connection is restored before chatting.')
+                      return
+                    }
+                    setChatInput('')
+                  }}>
+                    <input
+                      value={chatInput}
+                      onChange={(event) => setChatInput(event.target.value.slice(0, 500))}
+                      maxLength={500}
+                      placeholder="Message your table..."
+                      aria-label="Chat message"
+                      disabled={!isConnected}
+                    />
+                    <button type="submit" aria-label="Send chat message" disabled={!isConnected || !chatInput.trim()}>
+                      <Send size={16} />
+                    </button>
+                  </form>
+                  {remoteAudioStreams.map(({ playerId: remotePlayerId, stream }) => (
+                    <RemoteAudio
+                      key={remotePlayerId}
+                      stream={stream}
+                      muted={muteAllVoice || mutedVoicePlayerIds.has(remotePlayerId)}
+                    />
+                  ))}
+                  </div>
+                  <div className={`comms-view music-view${commsDrawerTab === 'music' ? ' is-active' : ''}`} aria-hidden={commsDrawerTab !== 'music'}>
+                    <section className="music-now-playing">
+                      <div className="music-section-heading">
+                        <div>
+                          <span className="music-eyebrow">{musicState?.isPlaying ? 'NOW PLAYING' : 'TABLE SOUNDTRACK'}</span>
+                          {musicState?.videoId
+                            ? <a href={`https://youtu.be/${musicState.videoId}`} target="_blank" rel="noreferrer">YouTube track <Music2 size={13} /></a>
+                            : <b>Pick a song for the table</b>}
+                        </div>
+                        {musicState?.videoId && (
+                          <button
+                            type="button"
+                            className="music-play-toggle"
+                            onClick={() => controlSharedMusic(musicState.isPlaying ? 'pause' : 'play')}
+                            disabled={!isConnected}
+                          >
+                            {musicState.isPlaying ? <Pause size={14} /> : <Play size={14} />}
+                            {musicState.isPlaying ? 'Pause for all' : 'Play for all'}
+                          </button>
+                        )}
+                      </div>
+                      <SharedMusicPlayer music={musicState} />
+                    </section>
+                    <form className="music-link-form" onSubmit={submitSharedMusic}>
+                      <label htmlFor="shared-music-link">Play a YouTube link for everyone</label>
+                      <div className="music-input-row">
+                        <input
+                          id="shared-music-link"
+                          type="url"
+                          value={sharedMusicUrl}
+                          onChange={(event) => {
+                            setSharedMusicUrl(event.target.value)
+                            setMusicError('')
+                          }}
+                          placeholder="Paste a YouTube link"
+                          aria-label="YouTube link to play for everyone"
+                          disabled={!isConnected}
+                        />
+                        <button type="submit" disabled={!isConnected || !sharedMusicUrl.trim()}>
+                          <Play size={15} /> Play
+                        </button>
+                      </div>
+                      <p>Everyone in the room gets the same track and playback position.</p>
+                    </form>
+                    <section className="winning-song-card">
+                      <div className="winning-song-heading">
+                        <span className="winning-song-icon"><Trophy size={16} /></span>
+                        <div>
+                          <b>Your winning song</b>
+                          <p>It starts for everyone when you win.</p>
+                        </div>
+                      </div>
+                      {myWinningSong && (
+                        <div className="winning-song-saved">
+                          <a href={winnerSongUrl} target="_blank" rel="noreferrer">
+                            <Music2 size={14} /> Saved YouTube song
+                          </a>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (sendRoomMessage('set_winning_song', { videoId: null })) setMusicError('')
+                              else setMusicError('Reconnect to the room before changing your winning song.')
+                            }}
+                            disabled={!isConnected}
+                          >
+                            Clear
+                          </button>
+                        </div>
+                      )}
+                      <form className="music-link-form winning-song-form" onSubmit={submitWinningSong}>
+                        <label htmlFor="winning-song-link">{myWinningSong ? 'Choose a different song' : 'Paste your winning song'}</label>
+                        <div className="music-input-row">
+                          <input
+                            id="winning-song-link"
+                            type="url"
+                            value={winningSongUrl}
+                            onChange={(event) => {
+                              setWinningSongUrl(event.target.value)
+                              setMusicError('')
+                            }}
+                            placeholder="Paste a YouTube link"
+                            aria-label="YouTube winning song link"
+                            disabled={!isConnected}
+                          />
+                          <button type="submit" disabled={!isConnected || !winningSongUrl.trim()}>
+                            <Check size={15} /> Save
+                          </button>
+                        </div>
+                      </form>
+                    </section>
+                    {musicError && <p className="music-error" role="alert">{musicError}</p>}
+                  </div>
+                </section>
+              </aside>
+            </>
+          )}
         </section>
       )}
 
@@ -2254,51 +3374,41 @@ function App() {
             </div>
           </header>
 
-          <div className="winner-portrait">
-            <div className="winner-confetti" aria-hidden="true">
-              {Array.from({ length: 36 }, (_, index) => (
-                <span
-                  key={index}
-                  className={`confetti-piece confetti-${index % 6}`}
-                  style={{
-                    '--confetti-index': index,
-                    '--confetti-x': `${(index * 37) % 100}%`,
-                    '--confetti-delay': `${(index % 12) * 45}ms`,
-                    '--confetti-drift': `${((index * 29) % 180) - 90}px`,
-                  }}
-                />
-              ))}
-            </div>
+          <main className="winner-portrait">
+            <div className="winner-card">
+              <div className="winner-heading">
+                <span className="winner-icon" aria-hidden="true"><Trophy size={20} /></span>
+                <div>
+                  <div className="eyebrow">MATCH COMPLETE</div>
+                  <h1 id="winner-title">{game.winner} wins</h1>
+                </div>
+              </div>
 
-            <div className="popper popper-left" aria-hidden="true"><span /><span /><span /><span /><span /></div>
-            <div className="popper popper-right" aria-hidden="true"><span /><span /><span /><span /><span /></div>
-
-            <main className="winner-card">
-              <div className="winner-crown" aria-hidden="true"><Crown size={28} /></div>
-              <div className="eyebrow">WINNER</div>
-              <h1 id="winner-title">{game.winner}</h1>
-              <p className="winner-subtitle">The table belongs to you</p>
-
-              <div className="winner-rankings">
+              <div className="winner-rankings" aria-label="Final standings">
                 {standings.map((player, index) => (
                   <div key={player.id} className={`winner-pill ${index === 0 ? 'first' : index === 1 ? 'second' : 'third'}`}>
                     <span className={`winner-avatar avatar avatar-${player.color}`}>{player.initials}</span>
-                    <span className="winner-place">{index + 1}</span>
+                    <span className="winner-place">{String(index + 1).padStart(2, '0')}</span>
                     <b>{player.name}</b>
                     <small>{player.hand.length} cards left</small>
                   </div>
                 ))}
               </div>
 
-              <button className="primary-button full winner-action" onClick={() => setScreen('table')}>
-                <Crown size={16} /> View final table
-              </button>
-            </main>
-          </div>
+              <div className="winner-actions">
+                <button className="winner-action-primary" onClick={() => setScreen('table')}>
+                  <Layers3 size={16} /> View final table
+                </button>
+                <button className="winner-action-secondary" onClick={leaveMultiplayerRoom}>
+                  Leave room
+                </button>
+              </div>
+            </div>
+          </main>
         </section>
       )}
 
-      {screen !== 'landing' && screen !== 'new-game' && screen !== 'join-game' && screen !== 'table' && screen !== 'lobby' && screen !== 'winner' && (
+      {screen !== 'landing' && screen !== 'new-game' && screen !== 'join-game' && screen !== 'account' && screen !== 'leaderboard' && screen !== 'table' && screen !== 'lobby' && screen !== 'winner' && (
         <div className="toast">Game state is loading...</div>
       )}
 

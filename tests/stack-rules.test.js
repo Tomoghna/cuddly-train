@@ -273,6 +273,23 @@ test('allows a joker to be added to either physical end of a compatible stack', 
   assert.equal(canExtendStackOnSide(existing, [joker], 'right'), true)
 })
 
+test('does not allow a joker before the low ace in an ace-starting sequence', () => {
+  const existing = [
+    { id: 'ace', rank: 'A', suit: '♣' },
+    { id: 'two', rank: '2', suit: '♣' },
+    { id: 'three', rank: '3', suit: '♣' },
+    { id: 'four', rank: '4', suit: '♣' },
+  ]
+  const jokerThree = { id: 'joker-three-diamonds', rank: '3', suit: '♦', isJoker: true }
+
+  assert.equal(canExtendStackOnSide(existing, [jokerThree], 'left'), false)
+  assert.equal(canInsertCardsAtIndex(existing, [jokerThree], 0), false)
+  assert.deepEqual(
+    insertCardsAtIndex(existing, [jokerThree], existing.length),
+    [...existing, jokerThree],
+  )
+})
+
 test('detects a complete same-rank set that cannot accept more cards', () => {
   const stack = [
     { id: '1', rank: '9', suit: '♠', color: 'black', isJoker: false },

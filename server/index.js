@@ -1,15 +1,28 @@
 import { createServer } from 'node:http'
 import { randomUUID } from 'node:crypto'
+import express from 'express'
 import { WebSocketServer } from 'ws'
 import { addCardsToStack, canExtendStackOnSide, canInsertCardsAtIndex, canSeeJoker, getJokerLabel, hasPlayerPlayedStack, insertCardsAtIndex, isValidStack, markJokers, orderStackCards, ranks, reshuffleDiscardIntoDeck, suits } from '../src/gameRules.js'
+import { createAccountStore } from './accountStore.js'
+import { createAuthRouter, hashSessionToken, readSessionCookie } from './authApi.js'
 
 const rooms = new Map()
 const reconnectGraceMs = Math.max(1_000, Number(process.env.FISS_RECONNECT_MS || 300_000))
 const port = Number(process.env.PORT || 3001)
-const server = createServer((request, response) => {
-  response.writeHead(200, { 'content-type': 'application/json' })
-  response.end(JSON.stringify({ service: 'fiss-realtime', rooms: rooms.size, status: 'ok' }))
+const accountStore = createAccountStore()
+const app = express()
+app.disable('x-powered-by')
+app.use(express.json({ limit: '16kb' }))
+app.get(['/', '/health'], (_request, response) => {
+  response.json({ service: 'fiss-realtime', rooms: rooms.size, status: 'ok' })
 })
+app.use('/api', createAuthRouter(accountStore))
+app.use((error, _request, response, _next) => {
+  console.error('HTTP request failed.', error)
+  response.status(error.status && error.status < 500 ? error.status : 500)
+    .json({ error: error.status && error.status < 500 ? 'Request payload is invalid.' : 'The server could not complete the request.' })
+})
+const server = createServer(app)
 const wss = new WebSocketServer({ server, maxPayload: 64 * 1024 })
 
 function newRoom(id) {
@@ -35,6 +48,18 @@ function newRoom(id) {
     jokerSeenBy: new Set(),
     reshuffleVersion: 0,
     disconnectTimers: new Map(),
+    chatMessages: [],
+    voicePlayers: new Set(),
+    music: {
+      videoId: null,
+      isPlaying: false,
+      startedAt: null,
+      positionSeconds: 0,
+      updatedBy: null,
+    },
+    winnerPlayerId: null,
+    resultRecorded: false,
+    matchId: null,
   }
   rooms.set(id, room)
   return room
@@ -72,6 +97,21 @@ function getPlayerInitials(name) {
   return (words.length > 1 ? words.slice(0, 2).map((word) => word[0]).join('') : name.slice(0, 2)).toUpperCase()
 }
 
+function isValidYouTubeVideoId(videoId) {
+  return typeof videoId === 'string' && /^[A-Za-z0-9_-]{11}$/.test(videoId)
+}
+
+function playWinnerSong(room, player) {
+  if (!player?.winningSong) return
+  room.music = {
+    videoId: player.winningSong.videoId,
+    isPlaying: true,
+    startedAt: Date.now(),
+    positionSeconds: 0,
+    updatedBy: player.id,
+  }
+}
+
 function validateRoomId(roomId) {
   return typeof roomId === 'string'
     && roomId.trim().length > 0
@@ -101,6 +141,9 @@ function buildDeck() {
 
 function startRoom(room) {
   if (room.started) return
+  room.matchId = randomUUID()
+  room.resultRecorded = false
+  room.winnerPlayerId = null
   room.deck = buildDeck()
   room.discard = []
   room.stacks = []
@@ -129,6 +172,23 @@ function startRoom(room) {
   room.started = true
 }
 
+function recordRoomResult(room) {
+  if (!room.winner || !room.winnerPlayerId || room.resultRecorded) return
+  accountStore.recordMatch({
+    id: room.matchId,
+    roomId: room.id,
+    winnerUserId: room.players.find((player) => player.id === room.winnerPlayerId)?.accountId ?? null,
+    endedAt: new Date().toISOString(),
+    players: room.players
+      .filter((player) => player.accountId)
+      .map((player) => ({
+        userId: player.accountId,
+        points: room.scores[player.id] ?? 0,
+      })),
+  })
+  room.resultRecorded = true
+}
+
 function roomSnapshot(room, recipientId) {
   const jokerVisible = canSeeJoker(room.jokerMode, recipientId, [...room.jokerSeenBy])
   const snapshotCard = (card) => {
@@ -153,6 +213,8 @@ function roomSnapshot(room, recipientId) {
     jokerLabel: jokerVisible ? room.jokerLabel : null,
     jokerReference: jokerVisible ? room.jokerReference : null,
     jokerVisible,
+    chatMessages: room.chatMessages,
+    music: room.music,
     started: room.started,
     deckCount: room.deck.length,
     discard: room.discard.map(snapshotCard),
@@ -161,12 +223,18 @@ function roomSnapshot(room, recipientId) {
       ...stack,
       cards: stack.cards.map(snapshotCard),
     })),
-    players: room.players.map((player) => ({
-      ...player,
-      connected: room.clients.has(player.id),
-      handCount: player.hand?.length ?? 0,
-      hand: player.id === recipientId ? (player.hand ?? []).map(snapshotCard) : [],
-    })),
+    players: room.players.map((player) => {
+      const publicPlayer = { ...player }
+      delete publicPlayer.accountId
+      return {
+        ...publicPlayer,
+        connected: room.clients.has(player.id),
+        handCount: player.hand?.length ?? 0,
+        hand: player.id === recipientId ? (player.hand ?? []).map(snapshotCard) : [],
+        voiceEnabled: room.voicePlayers.has(player.id),
+        winningSong: player.winningSong ?? null,
+      }
+    }),
   }
 }
 
@@ -194,13 +262,17 @@ function finishTurn(room) {
   room.hasPlayedStackThisTurn = false
 }
 
-wss.on('connection', (socket) => {
+wss.on('connection', (socket, request) => {
   socket.isAlive = true
   let messageCount = 0
   const rateWindow = setInterval(() => { messageCount = 0 }, 1000)
   socket.on('pong', () => { socket.isAlive = true })
   let room
   let playerId
+  const sessionToken = readSessionCookie(request.headers.cookie)
+  socket.accountUser = sessionToken
+    ? accountStore.getUserForSession(hashSessionToken(sessionToken))
+    : null
   socket.send(JSON.stringify({ type: 'connected', serverTime: new Date().toISOString() }))
   socket.on('message', (raw) => {
     messageCount += 1
@@ -222,15 +294,26 @@ wss.on('connection', (socket) => {
         reject(socket, 'INVALID_PLAYER_ID', 'Player ID must contain only letters, numbers, and hyphens')
         return
       }
-      const requestedName = message.name === undefined ? null : normalizePlayerName(message.name)
+      const requestedName = message.name === undefined
+        ? socket.accountUser?.username ?? null
+        : normalizePlayerName(message.name)
       if (message.name !== undefined && !requestedName) {
         reject(socket, 'INVALID_PLAYER_NAME', 'Player name must be between 1 and 24 characters')
         return
       }
       room = getRoom(message.roomId)
-      const existingPlayer = message.playerId
-        ? room.players.find((candidate) => candidate.id === message.playerId)
+      playerId = socket.accountUser?.id || message.playerId || randomUUID()
+      if (!validatePlayerId(playerId)) {
+        reject(socket, 'INVALID_PLAYER_ID', 'Player ID must contain only letters, numbers, and hyphens')
+        return
+      }
+      const existingPlayer = playerId
+        ? room.players.find((candidate) => candidate.id === playerId)
         : null
+      if (existingPlayer?.accountId && existingPlayer.accountId !== socket.accountUser?.id) {
+        reject(socket, 'ACCOUNT_LOGIN_REQUIRED', 'Sign in to rejoin this account player')
+        return
+      }
       if (existingPlayer && room.clients.has(existingPlayer.id)) {
         reject(socket, 'PLAYER_ALREADY_CONNECTED', 'That player is already connected')
         return
@@ -238,11 +321,6 @@ wss.on('connection', (socket) => {
       if (!existingPlayer && room.players.length >= room.maxPlayers) {
         socket.send(JSON.stringify({ type: 'error', code: 'ROOM_FULL', message: 'This table already has four players' }))
         socket.close()
-        return
-      }
-      playerId = message.playerId || randomUUID()
-      if (!validatePlayerId(playerId)) {
-        reject(socket, 'INVALID_PLAYER_ID', 'Player ID must contain only letters, numbers, and hyphens')
         return
       }
       if (room.disconnectTimers.has(playerId)) {
@@ -259,6 +337,7 @@ wss.on('connection', (socket) => {
           initials: getPlayerInitials(name),
           color: ['mint', 'violet', 'amber', 'rose'][index % 4],
           hand: [],
+          accountId: socket.accountUser?.id ?? null,
         })
       } else if (requestedName) {
         existingPlayer.name = requestedName
@@ -269,6 +348,132 @@ wss.on('connection', (socket) => {
       return
     }
     if (!room) { reject(socket, 'JOIN_REQUIRED', 'Join a room first'); return }
+    if (message.type === 'chat_send') {
+      if (!isPlainObject(message.payload) || typeof message.payload.text !== 'string') {
+        rejectInvalidPayload(socket)
+        return
+      }
+      const text = message.payload.text.trim()
+      if (!text || text.length > 500) {
+        reject(socket, 'INVALID_CHAT_MESSAGE', 'Chat messages must be between 1 and 500 characters')
+        return
+      }
+      const player = room.players.find((candidate) => candidate.id === playerId)
+      if (!player) { reject(socket, 'PLAYER_NOT_FOUND', 'You are not part of this table'); return }
+      const chatMessage = {
+        id: randomUUID(),
+        playerId,
+        name: player.name,
+        text,
+        createdAt: new Date().toISOString(),
+      }
+      room.chatMessages.push(chatMessage)
+      if (room.chatMessages.length > 50) room.chatMessages.shift()
+      room.clients.forEach((client) => {
+        if (client.readyState === 1) client.send(JSON.stringify({ type: 'chat_message', message: chatMessage }))
+      })
+      return
+    }
+    if (message.type === 'set_winning_song') {
+      if (!isPlainObject(message.payload)) { rejectInvalidPayload(socket); return }
+      const { videoId } = message.payload
+      if (videoId !== null && !isValidYouTubeVideoId(videoId)) {
+        reject(socket, 'INVALID_MUSIC_TRACK', 'Paste a valid YouTube video link or clear your winning song')
+        return
+      }
+      const player = room.players.find((candidate) => candidate.id === playerId)
+      if (!player) { reject(socket, 'PLAYER_NOT_FOUND', 'You are not part of this table'); return }
+      player.winningSong = videoId ? { videoId } : null
+      publishRoom(room)
+      return
+    }
+    if (message.type === 'start_music') {
+      if (!isPlainObject(message.payload) || !isValidYouTubeVideoId(message.payload.videoId)) {
+        reject(socket, 'INVALID_MUSIC_TRACK', 'Paste a valid YouTube video link to play for the table')
+        return
+      }
+      room.music = {
+        videoId: message.payload.videoId,
+        isPlaying: true,
+        startedAt: Date.now(),
+        positionSeconds: 0,
+        updatedBy: playerId,
+      }
+      publishRoom(room)
+      return
+    }
+    if (message.type === 'control_music') {
+      if (
+        !isPlainObject(message.payload)
+        || !['play', 'pause'].includes(message.payload.action)
+        || (message.payload.positionSeconds !== undefined
+          && (!Number.isFinite(message.payload.positionSeconds)
+            || message.payload.positionSeconds < 0
+            || message.payload.positionSeconds > 86_400))
+      ) {
+        rejectInvalidPayload(socket)
+        return
+      }
+      if (!room.music.videoId) {
+        reject(socket, 'NO_MUSIC_TRACK', 'Add a YouTube song before controlling room music')
+        return
+      }
+      const positionSeconds = Math.floor(message.payload.positionSeconds ?? room.music.positionSeconds)
+      room.music = {
+        ...room.music,
+        isPlaying: message.payload.action === 'play',
+        startedAt: message.payload.action === 'play' ? Date.now() : null,
+        positionSeconds,
+        updatedBy: playerId,
+      }
+      publishRoom(room)
+      return
+    }
+    if (message.type === 'voice_status') {
+      if (!isPlainObject(message.payload) || typeof message.payload.enabled !== 'boolean') {
+        rejectInvalidPayload(socket)
+        return
+      }
+      if (message.payload.enabled) room.voicePlayers.add(playerId)
+      else room.voicePlayers.delete(playerId)
+      publishRoom(room)
+      return
+    }
+    if (message.type === 'rtc_signal') {
+      const payload = message.payload
+      const signal = payload?.signal
+      const target = room.clients.get(payload?.targetId)
+      if (
+        !isPlainObject(payload)
+        || typeof payload.targetId !== 'string'
+        || payload.targetId === playerId
+        || !target
+        || !room.voicePlayers.has(playerId)
+        || !room.voicePlayers.has(payload.targetId)
+        || !isPlainObject(signal)
+      ) {
+        reject(socket, 'INVALID_SIGNAL', 'The voice connection target is invalid')
+        return
+      }
+      const validDescription = ['offer', 'answer'].includes(signal.type)
+        && typeof signal.sdp === 'string'
+        && signal.sdp.length <= 16_000
+      const validCandidate = signal.type === 'ice'
+        && isPlainObject(signal.candidate)
+        && typeof signal.candidate.candidate === 'string'
+        && signal.candidate.candidate.length <= 2_048
+        && (signal.candidate.sdpMid === null || (typeof signal.candidate.sdpMid === 'string' && signal.candidate.sdpMid.length <= 256))
+        && (signal.candidate.sdpMLineIndex === null || Number.isInteger(signal.candidate.sdpMLineIndex))
+        && (signal.candidate.usernameFragment === undefined || signal.candidate.usernameFragment === null || (typeof signal.candidate.usernameFragment === 'string' && signal.candidate.usernameFragment.length <= 256))
+      if (!validDescription && !validCandidate) {
+        reject(socket, 'INVALID_SIGNAL', 'The voice connection signal is invalid')
+        return
+      }
+      if (target.readyState === 1) {
+        target.send(JSON.stringify({ type: 'rtc_signal', from: playerId, signal }))
+      }
+      return
+    }
     if (message.type === 'set_player_name') {
       if (!isPlainObject(message.payload)) { rejectInvalidPayload(socket); return }
       const name = normalizePlayerName(message.payload.name)
@@ -420,7 +625,11 @@ wss.on('connection', (socket) => {
         if (room.jokerMode === 'blind') room.jokerSeenBy.add(playerId)
         active.hand = active.hand.filter((card) => !cardIds.includes(card.id))
         room.scores[playerId] = (room.scores[playerId] || 0) + cardIds.length * 10
-        if (active.hand.length === 0) room.winner = active.name
+        if (active.hand.length === 0) {
+          room.winner = active.name
+          room.winnerPlayerId = active.id
+          playWinnerSong(room, active)
+        }
         if (room.winner) {
           room.phase = 'draw'
           room.hasDrawnThisTurn = false
@@ -428,6 +637,7 @@ wss.on('connection', (socket) => {
         } else {
           room.hasPlayedStackThisTurn = true
         }
+        recordRoomResult(room)
         publishRoom(room)
         return
       }
@@ -444,7 +654,11 @@ wss.on('connection', (socket) => {
         }
         active.hand = active.hand.filter((card) => card.id !== discarded.id)
         room.discard.unshift(discarded)
-        if (active.hand.length === 0) room.winner = active.name
+        if (active.hand.length === 0) {
+          room.winner = active.name
+          room.winnerPlayerId = active.id
+          playWinnerSong(room, active)
+        }
         if (room.winner) {
           room.phase = 'draw'
           room.hasDrawnThisTurn = false
@@ -452,6 +666,7 @@ wss.on('connection', (socket) => {
         } else {
           finishTurn(room)
         }
+        recordRoomResult(room)
         publishRoom(room)
         return
       }
@@ -492,6 +707,7 @@ wss.on('connection', (socket) => {
     clearInterval(rateWindow)
     if (!room || !playerId || room.clients.get(playerId) !== socket) return
     room.clients.delete(playerId)
+    room.voicePlayers.delete(playerId)
     publishRoom(room)
 
     if (room.disconnectTimers.has(playerId)) {
@@ -500,6 +716,7 @@ wss.on('connection', (socket) => {
     const timer = setTimeout(() => {
       room.disconnectTimers.delete(playerId)
       room.players = room.players.filter((player) => player.id !== playerId)
+      room.voicePlayers.delete(playerId)
       room.scores = Object.fromEntries(
         Object.entries(room.scores).filter(([id]) => id !== playerId),
       )

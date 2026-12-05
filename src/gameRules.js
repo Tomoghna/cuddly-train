@@ -190,6 +190,11 @@ function getValidStackInsertion(existing = [], candidate = [], index) {
     if (!isInSequenceOrder) continue
 
     const mergedJokerAssignments = getSequenceJokerAssignments(merged)
+    if ([...mergedJokerAssignments.values()].some((value) => (
+      !Number.isInteger(value) || value < 1 || value > 14
+    ))) {
+      continue
+    }
     if ([...existingJokerAssignments].some(([jokerId, value]) => mergedJokerAssignments.get(jokerId) !== value)) {
       continue
     }
