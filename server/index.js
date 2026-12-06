@@ -57,6 +57,8 @@ function newRoom(id) {
       positionSeconds: 0,
       updatedBy: null,
     },
+    tableMusic: null,
+    winnerMusic: null,
     winnerPlayerId: null,
     resultRecorded: false,
     matchId: null,
@@ -102,14 +104,19 @@ function isValidYouTubeVideoId(videoId) {
 }
 
 function playWinnerSong(room, player) {
-  if (!player?.winningSong) return
-  room.music = {
+  if (!player?.winningSong) {
+    room.winnerMusic = null
+    room.music = null
+    return
+  }
+  room.winnerMusic = {
     videoId: player.winningSong.videoId,
     isPlaying: true,
     startedAt: Date.now(),
     positionSeconds: 0,
     updatedBy: player.id,
   }
+  room.music = room.winnerMusic
 }
 
 function validateRoomId(roomId) {
@@ -144,6 +151,8 @@ function startRoom(room) {
   room.matchId = randomUUID()
   room.resultRecorded = false
   room.winnerPlayerId = null
+  room.winnerMusic = null
+  room.music = room.tableMusic
   room.deck = buildDeck()
   room.discard = []
   room.stacks = []
@@ -214,7 +223,9 @@ function roomSnapshot(room, recipientId) {
     jokerReference: jokerVisible ? room.jokerReference : null,
     jokerVisible,
     chatMessages: room.chatMessages,
-    music: room.music,
+    tableMusic: room.tableMusic,
+    winnerMusic: room.winnerMusic,
+    music: room.winner ? room.winnerMusic : room.tableMusic,
     started: room.started,
     deckCount: room.deck.length,
     discard: room.discard.map(snapshotCard),
@@ -392,13 +403,14 @@ wss.on('connection', (socket, request) => {
         reject(socket, 'INVALID_MUSIC_TRACK', 'Paste a valid YouTube video link to play for the table')
         return
       }
-      room.music = {
+      room.tableMusic = {
         videoId: message.payload.videoId,
         isPlaying: true,
         startedAt: Date.now(),
         positionSeconds: 0,
         updatedBy: playerId,
       }
+      room.music = room.winner ? room.winnerMusic : room.tableMusic
       publishRoom(room)
       return
     }
@@ -414,18 +426,19 @@ wss.on('connection', (socket, request) => {
         rejectInvalidPayload(socket)
         return
       }
-      if (!room.music.videoId) {
+      if (!room.tableMusic?.videoId) {
         reject(socket, 'NO_MUSIC_TRACK', 'Add a YouTube song before controlling room music')
         return
       }
-      const positionSeconds = Math.floor(message.payload.positionSeconds ?? room.music.positionSeconds)
-      room.music = {
-        ...room.music,
+      const positionSeconds = Math.floor(message.payload.positionSeconds ?? room.tableMusic.positionSeconds)
+      room.tableMusic = {
+        ...room.tableMusic,
         isPlaying: message.payload.action === 'play',
         startedAt: message.payload.action === 'play' ? Date.now() : null,
         positionSeconds,
         updatedBy: playerId,
       }
+      room.music = room.winner ? room.winnerMusic : room.tableMusic
       publishRoom(room)
       return
     }

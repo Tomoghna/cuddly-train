@@ -124,25 +124,28 @@ function getYouTubeVideoId(value) {
   return /^[A-Za-z0-9_-]{11}$/.test(videoId ?? '') ? videoId : null
 }
 
-const SharedMusicPlayer = memo(function SharedMusicPlayer({ music }) {
+const SharedMusicPlayer = memo(function SharedMusicPlayer({ music, kind = 'table' }) {
   if (!music?.videoId) {
     return (
       <div className="music-player-empty">
         <span className="music-player-icon"><Music2 size={22} /></span>
-        <b>No song is playing yet</b>
-        <span>Add a YouTube link below to set the table soundtrack.</span>
+        <b>{kind === 'winner' ? 'No winning song saved' : 'No song is playing yet'}</b>
+        <span>{kind === 'winner'
+          ? 'The winner can save a different YouTube winning song.'
+          : 'Add a YouTube link below to set the table soundtrack.'}</span>
       </div>
     )
   }
 
-  const embedUrl = `https://www.youtube-nocookie.com/embed/${music.videoId}?autoplay=${music.isPlaying ? 1 : 0}&controls=1&playsinline=1&rel=0&start=${music.startPositionSeconds ?? music.positionSeconds}`
+  const embedUrl = `https://www.youtube.com/embed/${music.videoId}?autoplay=${music.isPlaying ? 1 : 0}&controls=1&playsinline=1&rel=0&start=${music.startPositionSeconds ?? music.positionSeconds ?? 0}`
 
   return (
     <div className="music-player-wrap">
       <iframe
+        key={`${kind}-${music.videoId}-${music.startedAt ?? 'paused'}`}
         className="music-player"
         src={embedUrl}
-        title="Shared table music"
+        title={kind === 'winner' ? 'Winner song' : 'Shared table music'}
         allow="autoplay; encrypted-media; picture-in-picture; web-share"
         referrerPolicy="strict-origin-when-cross-origin"
         allowFullScreen
@@ -433,14 +436,19 @@ function HandTurnTimer({ onExpire }) {
   }, [])
 
   return (
-    <span
-      className={`hand-turn-timer ${secondsRemaining <= 5 ? 'urgent' : ''}`}
-      role="timer"
+    <div
+      className={`hand-turn-timer ${secondsRemaining <= 30 ? 'urgent' : ''} ${secondsRemaining <= 15 ? 'critical' : ''}`}
+      role="progressbar"
       aria-label={`${secondsRemaining} seconds remaining`}
+      aria-valuemin={0}
+      aria-valuemax={TURN_DURATION_SECONDS}
+      aria-valuenow={secondsRemaining}
     >
-      <span className="hand-turn-timer-label">TIME</span>
-      {secondsRemaining}s
-    </span>
+      <span
+        className="hand-turn-timer-fill"
+        style={{ width: `${(secondsRemaining / TURN_DURATION_SECONDS) * 100}%` }}
+      />
+    </div>
   )
 }
 
@@ -2868,9 +2876,6 @@ function App() {
                   </span>
                   <b>Your hand</b><span className="hand-count">{currentHand.length}</span>
                 </div>
-                {shouldRunTurnTimer && (
-                  <HandTurnTimer onExpire={autoDiscardTimedOutTurn} />
-                )}
                 <button className="sort-button" onClick={sortHand}>Sort</button>
               </div>
               <div
@@ -2947,6 +2952,9 @@ function App() {
                   )
                 })}
               </div>
+              {shouldRunTurnTimer && (
+                <HandTurnTimer onExpire={autoDiscardTimedOutTurn} />
+              )}
               <div className="action-dock">
                 {game.phase === 'draw' ? (
                   <>
@@ -3355,7 +3363,7 @@ function App() {
                     <Music2 size={14} />
                     <span>{game.winner}&apos;s winning song</span>
                   </div>
-                  <SharedMusicPlayer music={musicState} />
+                  <SharedMusicPlayer music={musicState} kind="winner" />
                 </section>
               )}
 
