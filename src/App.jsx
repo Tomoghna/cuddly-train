@@ -384,90 +384,17 @@ function LeaderboardScreen({ apiUrl, onBack }) {
   )
 }
 
-const pipLayouts = {
-  A: [[50, 50]],
-  2: [[50, 22], [50, 78]],
-  3: [[50, 20], [50, 50], [50, 80]],
-  4: [[29, 22], [71, 22], [29, 78], [71, 78]],
-  5: [[29, 22], [71, 22], [50, 50], [29, 78], [71, 78]],
-  6: [[29, 20], [71, 20], [29, 50], [71, 50], [29, 80], [71, 80]],
-  7: [[29, 18], [71, 18], [29, 42], [71, 42], [50, 30], [29, 72], [71, 72]],
-  8: [[29, 16], [71, 16], [29, 38], [71, 38], [29, 62], [71, 62], [29, 84], [71, 84]],
-  9: [[29, 15], [71, 15], [29, 36], [71, 36], [50, 50], [29, 64], [71, 64], [29, 85], [71, 85]],
-  10: [[29, 14], [71, 14], [29, 32], [71, 32], [29, 50], [71, 50], [29, 68], [71, 68], [29, 86], [71, 86]],
-}
+const cardAssetSuits = { '♣': 'clubs', '♦': 'diamonds', '♥': 'hearts', '♠': 'spades' }
+const cardAssetRanks = { A: 'ace', J: 'jack', Q: 'queen', K: 'king' }
 
-function CourtCardArt({ rank, suit }) {
-  const suitColor = suit === '♥' || suit === '♦' ? '#b9343b' : '#263f36'
-  const robeColor = rank === 'K' ? '#315944' : rank === 'Q' ? '#73506a' : '#3c6178'
-  const trimColor = rank === 'K' ? '#d5a744' : rank === 'Q' ? '#cf9d5a' : '#7fb4a0'
-
-  return (
-    <svg className={`court-art court-${rank.toLowerCase()}`} viewBox="0 0 64 76" aria-hidden="true">
-      <path d="M9 70c2-13 9-21 23-22 14 1 21 9 23 22z" fill={robeColor} stroke="#634c39" strokeWidth="1.5" />
-      <path d="m25 49 7 11 7-11-3-3h-8z" fill="#f2e7d0" stroke="#634c39" strokeWidth="1" />
-      <path d="M18 30c-3-9 2-17 10-19 9-2 17 4 18 13l-2 26-8 5H25l-7-7z" fill="#49352f" />
-      {rank === 'Q' && <path d="M20 34 15 62l10-7 3-13zm24 0 5 28-10-7-3-13z" fill="#49352f" />}
-      <path d="M20 25c1-8 23-10 24 1v13c0 9-5 15-12 15s-12-6-12-15z" fill="#f1c99b" stroke="#765b43" strokeWidth="1.2" />
-      <path d="M24 33q3-2 6 0m4 0q3-2 6 0" fill="none" stroke="#49352f" strokeWidth="1.5" strokeLinecap="round" />
-      <circle cx="27" cy="35" r="1" fill="#29332e" />
-      <circle cx="37" cy="35" r="1" fill="#29332e" />
-      <path d="m32 36-2 6h4" fill="none" stroke="#ad775d" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" />
-      <path d="M29 46q3 2 6 0" fill="none" stroke="#8b4e47" strokeWidth="1.3" strokeLinecap="round" />
-      {rank === 'K' && (
-        <>
-          <path d="M23 43q4 3 8 0 4 3 8 0l-2 9-6 5-6-5z" fill="#604238" />
-          <path d="M24 43q4 2 8 0 4 2 8 0" fill="none" stroke="#332c28" strokeWidth="2" strokeLinecap="round" />
-        </>
-      )}
-      {rank === 'K' && (
-        <g>
-          <path d="m18 23 2-11 8 6 4-10 5 10 8-6 2 12z" fill={trimColor} stroke="#765b43" strokeWidth="1.3" strokeLinejoin="round" />
-          <circle cx="32" cy="16" r="2" fill={suitColor} />
-        </g>
-      )}
-      {rank === 'Q' && (
-        <g>
-          <path d="m21 22 3-9 8 6 8-6 3 9z" fill={trimColor} stroke="#765b43" strokeWidth="1.3" strokeLinejoin="round" />
-          <circle cx="32" cy="17" r="2" fill={suitColor} />
-          <circle cx="18" cy="42" r="2" fill={trimColor} />
-          <circle cx="46" cy="42" r="2" fill={trimColor} />
-        </g>
-      )}
-      {rank === 'J' && (
-        <g>
-          <path d="M18 25q3-12 14-12t14 12l-5 3H23z" fill={trimColor} stroke="#765b43" strokeWidth="1.3" />
-          <path d="M31 13q-2-9 5-11 0 7 7 8-5 5-12 3" fill="#d8b66e" stroke="#765b43" strokeWidth="1.2" />
-          <path d="m22 25 10-5 10 5" fill="none" stroke="#f4e3ba" strokeWidth="1.3" />
-        </g>
-      )}
-      <path d="M12 66h40" stroke={trimColor} strokeWidth="2" opacity=".75" />
-      <text x="32" y="75" textAnchor="middle" fill={suitColor} fontSize="12" fontWeight="800">{suit}</text>
-    </svg>
-  )
+function getCardAssetPath(card) {
+  const suit = cardAssetSuits[card.suit]
+  const rank = cardAssetRanks[card.rank] ?? card.rank
+  return `/cards/${suit}-${rank}.webp`
 }
 
 function CardArtwork({ card }) {
-  const isFaceCard = ['J', 'Q', 'K'].includes(card.rank)
-  const pips = pipLayouts[card.rank] ?? []
-
-  return (
-    <>
-      <span className="playing-card-corner">{card.rank}<small>{card.suit}</small></span>
-      {isFaceCard ? (
-        <CourtCardArt rank={card.rank} suit={card.suit} />
-      ) : (
-        <span className={`card-pips pip-count-${card.rank}`} aria-hidden="true">
-          {pips.map(([left, top], index) => (
-            <span className="card-pip" key={`${left}-${top}-${index}`} style={{ left: `${left}%`, top: `${top}%` }}>
-              {card.suit}
-            </span>
-          ))}
-        </span>
-      )}
-      <span className="playing-card-corner corner-bottom">{card.rank}<small>{card.suit}</small></span>
-    </>
-  )
+  return <img className="card-face-art" src={getCardAssetPath(card)} alt="" draggable="false" />
 }
 
 function getDiscardCardTransform(cardId) {
@@ -713,6 +640,7 @@ function App() {
   const [chatInput, setChatInput] = useState('')
   const [chatDrawerOpen, setChatDrawerOpen] = useState(false)
   const [commsDrawerTab, setCommsDrawerTab] = useState('chat')
+  const [hasUnreadChat, setHasUnreadChat] = useState(false)
   const [musicState, setMusicState] = useState(null)
   const [sharedMusicUrl, setSharedMusicUrl] = useState('')
   const [winningSongUrl, setWinningSongUrl] = useState('')
@@ -731,6 +659,7 @@ function App() {
   const pendingRoomConfigurationRef = useRef(null)
   const previousRoomStateRef = useRef(null)
   const chatScrollRef = useRef(null)
+  const chatViewOpenRef = useRef(false)
   const chatBubbleTimersRef = useRef(new Map())
   const localAudioStreamRef = useRef(null)
   const peerConnectionsRef = useRef(new Map())
@@ -1126,6 +1055,11 @@ function App() {
     chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight
   }, [chatMessages])
 
+  useEffect(() => {
+    chatViewOpenRef.current = chatDrawerOpen && commsDrawerTab === 'chat'
+    if (chatViewOpenRef.current) setHasUnreadChat(false)
+  }, [chatDrawerOpen, commsDrawerTab])
+
   useEffect(() => () => {
     for (const timer of chatBubbleTimersRef.current.values()) window.clearTimeout(timer)
     chatBubbleTimersRef.current.clear()
@@ -1149,6 +1083,7 @@ function App() {
   const isMyTurn = game?.isSinglePlayer
     ? currentPlayer?.id === playerId
     : serverState.activePlayerId === playerId || (!serverState.activePlayerId && currentPlayer?.id === playerId)
+  const isRoomHost = game?.players[0]?.id === playerId
   const canActThisTurn = !game?.winner
     && (Boolean(game && currentPlayer && canPlayerAct(game, playerId)) || (isMyTurn && game?.phase === 'play'))
   const isConnected = connectionStatus === 'connected'
@@ -1370,6 +1305,14 @@ function App() {
             if (messages.some((chatMessage) => chatMessage.id === message.message.id)) return messages
             return [...messages, message.message].slice(-50)
           })
+          if (
+            message.message.playerId !== playerId
+            && !chatViewOpenRef.current
+            && !muteAllChatRef.current
+            && !mutedChatPlayerIdsRef.current.has(message.message.playerId)
+          ) {
+            setHasUnreadChat(true)
+          }
           if (!muteAllChatRef.current && !mutedChatPlayerIdsRef.current.has(message.message.playerId)) {
             showChatBubble(message.message, setChatBubbles, chatBubbleTimersRef)
           }
@@ -2026,48 +1969,47 @@ function App() {
   }
 
   const sortHand = () => {
-    setGame((current) => {
-      if (!current) return current
-      const active = current.players.find((player) => player.id === playerId)
-      if (!active) return current
-      const sorted = [...active.hand].sort((left, right) => {
-        const leftRank = ranks.indexOf(left.rank)
-        const rightRank = ranks.indexOf(right.rank)
-        if (leftRank !== rightRank) return leftRank - rightRank
-        return suits.indexOf(left.suit) - suits.indexOf(right.suit)
-      })
-
-      const updatedPlayers = current.players.map((player) =>
-        player.id === playerId ? { ...player, hand: sorted } : player,
-      )
-
-      return { ...current, players: updatedPlayers }
+    const active = game?.players.find((player) => player.id === playerId)
+    if (!active) return
+    const sorted = [...active.hand].sort((left, right) => {
+      const leftRank = ranks.indexOf(left.rank)
+      const rightRank = ranks.indexOf(right.rank)
+      if (leftRank !== rightRank) return leftRank - rightRank
+      return suits.indexOf(left.suit) - suits.indexOf(right.suit)
     })
+    setGame((current) => current && ({
+      ...current,
+      players: current.players.map((player) =>
+        player.id === playerId ? { ...player, hand: sorted } : player,
+      ),
+    }))
+    if (!game.isSinglePlayer) {
+      sendRoomMessage('reorder_hand', { cardIds: sorted.map((card) => card.id) })
+    }
   }
 
   const reorderHand = (draggedId, targetId, insertAfter) => {
     if (draggedId === targetId) return
 
-    setGame((current) => {
-      if (!current) return current
-      const active = current.players.find((player) => player.id === playerId)
-      if (!active) return current
+    const active = game?.players.find((player) => player.id === playerId)
+    if (!active) return
+    const hand = [...active.hand]
+    const draggedIndex = hand.findIndex((card) => card.id === draggedId)
+    if (draggedIndex === -1) return
+    const [draggedCard] = hand.splice(draggedIndex, 1)
+    const targetIndex = hand.findIndex((card) => card.id === targetId)
+    if (targetIndex === -1) return
+    hand.splice(targetIndex + (insertAfter ? 1 : 0), 0, draggedCard)
 
-      const hand = [...active.hand]
-      const draggedIndex = hand.findIndex((card) => card.id === draggedId)
-      if (draggedIndex === -1) return current
-      const [draggedCard] = hand.splice(draggedIndex, 1)
-      const targetIndex = hand.findIndex((card) => card.id === targetId)
-      if (targetIndex === -1) return current
-      hand.splice(targetIndex + (insertAfter ? 1 : 0), 0, draggedCard)
-
-      return {
-        ...current,
-        players: current.players.map((player) =>
-          player.id === playerId ? { ...player, hand } : player,
-        ),
-      }
-    })
+    setGame((current) => current && ({
+      ...current,
+      players: current.players.map((player) =>
+        player.id === playerId ? { ...player, hand } : player,
+      ),
+    }))
+    if (!game.isSinglePlayer) {
+      sendRoomMessage('reorder_hand', { cardIds: hand.map((card) => card.id) })
+    }
   }
 
   const startSinglePlayer = (countOverride = singlePlayerCount) => {
@@ -2691,7 +2633,7 @@ function App() {
                     title={canPeekJoker ? 'Press and drag in any direction to flip the deck and reveal the bottom card' : undefined}
                     disabled={!canDrawThisTurn && !canPeekJoker}
                   >
-                    <span /><span /><span className="playing-card back-card"><Layers3 size={24} /></span>
+                    <span /><span /><img className="playing-card back-card" src="/cards/back-blue.webp" alt="" draggable="false" />
                     {canPeekJoker && (
                       <span
                         className={`playing-card deck-peek-card ${game.jokerReference.color === 'red' ? 'red-card' : ''}`}
@@ -3085,11 +3027,12 @@ function App() {
                       setCommsDrawerTab('chat')
                       setChatDrawerOpen(true)
                     }}
-                    aria-label="Open chat"
+                    aria-label={hasUnreadChat ? 'Open chat, new messages' : 'Open chat'}
                     aria-expanded="false"
                     aria-controls="room-chat-drawer"
                   >
                     <MessageCircle size={21} />
+                    {hasUnreadChat && <span className="chat-unread-indicator" aria-hidden="true" />}
                   </button>
                 </>
               )}
@@ -3417,7 +3360,15 @@ function App() {
               )}
 
               <div className="winner-actions">
-                <button className="winner-action-primary" onClick={() => setScreen('table')}>
+                {!game.isSinglePlayer && isRoomHost && (
+                  <button className="winner-action-primary" onClick={openTable} disabled={!isConnected}>
+                    <RefreshCw size={16} /> Play again
+                  </button>
+                )}
+                {!game.isSinglePlayer && !isRoomHost && (
+                  <p className="winner-waiting-message">Waiting for {game.players[0]?.name ?? 'the host'} to start another game.</p>
+                )}
+                <button className="winner-action-secondary" onClick={() => setScreen('table')}>
                   <Layers3 size={16} /> View final table
                 </button>
                 <button className="winner-action-secondary" onClick={leaveMultiplayerRoom}>

@@ -140,7 +140,7 @@ function buildDeck() {
 }
 
 function startRoom(room) {
-  if (room.started) return
+  if (room.started && !room.winner) return
   room.matchId = randomUUID()
   room.resultRecorded = false
   room.winnerPlayerId = null
@@ -513,11 +513,33 @@ wss.on('connection', (socket, request) => {
     }
     if (message.type === 'start_game') {
       if (message.payload !== undefined && !isPlainObject(message.payload)) { rejectInvalidPayload(socket); return }
-      if (room.started) { publishRoom(room); return }
+      if (room.started && !room.winner) { publishRoom(room); return }
       if (playerId !== room.players[0]?.id) { reject(socket, 'NOT_ROOM_HOST', 'Only the host can start the game'); return }
       if (room.clients.size < 2) { reject(socket, 'NOT_ENOUGH_PLAYERS', 'A multiplayer table needs at least two players'); return }
       if (room.clients.size > room.maxPlayers) { reject(socket, 'ROOM_FULL', 'This table exceeds its configured player limit'); return }
       startRoom(room)
+      publishRoom(room)
+      return
+    }
+    if (message.type === 'reorder_hand') {
+      if (!isPlainObject(message.payload) || !Array.isArray(message.payload.cardIds)) { rejectInvalidPayload(socket); return }
+      if (!room.started) { reject(socket, 'GAME_NOT_STARTED', 'Start the game before rearranging your hand'); return }
+      if (room.winner) { reject(socket, 'ROUND_COMPLETE', 'The round is complete'); return }
+      const player = room.players.find((candidate) => candidate.id === playerId)
+      const cardIds = message.payload.cardIds
+      if (
+        !player
+        || cardIds.length !== player.hand.length
+        || cardIds.length > 52
+        || cardIds.some((cardId) => typeof cardId !== 'string' || cardId.length > 128)
+        || new Set(cardIds).size !== cardIds.length
+        || cardIds.some((cardId) => !player.hand.some((card) => card.id === cardId))
+      ) {
+        reject(socket, 'INVALID_HAND_ORDER', 'Choose every card in your hand exactly once')
+        return
+      }
+      const cardsById = new Map(player.hand.map((card) => [card.id, card]))
+      player.hand = cardIds.map((cardId) => cardsById.get(cardId))
       publishRoom(room)
       return
     }

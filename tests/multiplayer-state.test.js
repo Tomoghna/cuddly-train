@@ -128,6 +128,22 @@ test('server owns hands and advances turns after an authoritative discard', asyn
     assert.equal(started.players.find((player) => player.id === 'guest').hand.length, 0)
     assert.equal(started.deckCount + started.players.find((player) => player.id === 'host').hand.length + 8 + started.discard.length, 52)
 
+    const initialHostHand = started.players.find((player) => player.id === 'host').hand
+    const orderedCardIds = initialHostHand.map((card) => card.id).reverse()
+    const reordered = await sendAndWait(
+      host,
+      { type: 'reorder_hand', payload: { cardIds: orderedCardIds } },
+      (state) => state.players.find((player) => player.id === 'host').hand.map((card) => card.id).join(',') === orderedCardIds.join(','),
+    )
+    assert.deepEqual(reordered.players.find((player) => player.id === 'host').hand.map((card) => card.id), orderedCardIds)
+
+    const invalidHandOrderErrorPromise = waitForError(host)
+    host.send(JSON.stringify({
+      type: 'reorder_hand',
+      payload: { cardIds: [orderedCardIds[0], ...orderedCardIds] },
+    }))
+    assert.equal((await invalidHandOrderErrorPromise).code, 'INVALID_HAND_ORDER')
+
     const invalidStackTargetErrorPromise = waitForError(host)
     host.send(JSON.stringify({
       type: 'play_stack',
@@ -154,6 +170,10 @@ test('server owns hands and advances turns after an authoritative discard', asyn
     assert.equal(drawn.phase, 'play')
     assert.equal(drawn.hasDrawnThisTurn, true)
     assert.equal(drawn.players.find((player) => player.id === 'host').hand.length, 9)
+    assert.deepEqual(
+      drawn.players.find((player) => player.id === 'host').hand.slice(0, orderedCardIds.length).map((card) => card.id),
+      orderedCardIds,
+    )
 
     const hostHand = drawn.players.find((player) => player.id === 'host').hand
 
